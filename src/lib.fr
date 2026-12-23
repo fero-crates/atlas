@@ -1,0 +1,69 @@
+//! Zero-dependency 2D texture atlas packing for games, UI, and font rendering.
+//!
+//! Provides both **dynamic online allocators** (supporting incremental allocation, individual
+//! deallocation with free-space coalescing, and in-place growth) and an **offline batch packer**
+//! (for sprite sheets, icon atlases, and multi-page baking), plus pure-CPU pixel blitting with
+//! edge extrusion to eliminate linear-filtering and mipmap bleed.
+//!
+//! # Allocators
+//!
+//! * [`ShelfAllocator`] — fast `O(shelves)` row-based allocator with free-span coalescing and
+//!   in-place growth; ideal for glyph caches, UI icon streams, and uniformly-sized tiles.
+//! * [`GuillotineAllocator`] — 2D guillotine bin packer with Best-Short-Side/Long-Side/Area
+//!   heuristics, optional 90-degree rotation, and fixpoint free-rectangle merging; ideal for
+//!   heterogeneous game sprites, decals, lightmaps, and shadow atlases.
+//! * [`pack_rects`] — multi-page offline batch packer that sorts inputs by size, searches for
+//!   compact power-of-two or tight page dimensions, and outputs ready-to-use UV coordinates.
+//!
+//! # Optional Features
+//!
+//! * `serde` — `Serialize` and `Deserialize` implementations for rectangles, UV coordinates,
+//!   options, and [`AtlasManifest`] sprite-sheet metadata.
+//! * `gpu` — format-agnostic [`GpuAtlas`] backed by `gpu` with incremental `write_texture` uploads,
+//!   automatic edge extrusion, and zero-reupload GPU-to-GPU [`GpuAtlas::grow`].
+//!
+//! # Quick Start
+//!
+//! ```fero
+//! use atlas::{AllocatorOptions, GuillotineAllocator, PackItem, PackOptions, pack_rects};
+//!
+//! // Dynamic allocation + deallocation
+//! let mut alloc = GuillotineAllocator::new(512, 512);
+//! let hero = alloc.allocate(64, 96).unwrap();
+//! let uv = hero.uv(alloc.width(), alloc.height());
+//! assert!(uv.u_max > uv.u_min);
+//! assert!(alloc.deallocate(hero.id));
+//!
+//! // Offline batch packing
+//! let items = [
+//!     PackItem::new("hero", 64, 96),
+//!     PackItem::new("coin", 32, 32),
+//!     PackItem::new("banner", 256, 48),
+//! ];
+//! let packed = pack_rects(&items, &PackOptions::default());
+//! assert_eq!(packed.pages.len(), 1);
+//! assert_eq!(packed.items.len(), 3);
+//! ```
+
+#![deny(missing_docs)]
+
+mod blit;
+#[cfg(feature = "gpu")]
+mod gpu_atlas;
+mod guillotine;
+mod pack;
+#[cfg(feature = "serde")]
+mod serde_impl;
+mod shelf;
+mod types;
+
+pub use blit::{BlitPlacement, BlitSource, BlitTarget, blit_subimage, extrude_packed_patch};
+#[cfg(feature = "gpu")]
+pub use gpu_atlas::{AllocatorKind, GpuAtlas, GpuAtlasDescriptor};
+pub use guillotine::{GuillotineAllocator, GuillotineHeuristic, SplitRule};
+pub use pack::{
+    AtlasManifest, AtlasPageInfo, PackItem, PackOptions, PackResult, PackedItem, PackedPage,
+    SpriteEntry, pack_rects,
+};
+pub use shelf::ShelfAllocator;
+pub use types::{AllocId, Allocation, AllocatorOptions, AtlasRect, UvRect};

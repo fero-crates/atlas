@@ -1,0 +1,493 @@
+//! Dynamic 2D guillotine bin packer with free-rectangle merging, optional 90-degree rotation,
+//! and in-place growth.
+
+use crate::types::{AllocId, Allocation, AllocatorOptions, AtlasRect};
+
+/// Heuristic used by [`GuillotineAllocator`] to choose which free rectangle receives an
+/// incoming allocation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GuillotineHeuristic {
+    /// Minimizes the shorter leftover side (strongest general-purpose packing density).
+    BestShortSideFit,
+    /// Minimizes the longer leftover side.
+    BestLongSideFit,
+    /// Minimizes wasted area inside the chosen free rectangle.
+    BestAreaFit,
+}
+
+impl Default for GuillotineHeuristic {
+    fn default() -> GuillotineHeuristic {
+        GuillotineHeuristic::BestShortSideFit
+    }
+}
+
+/// Strategy used to split the L-shaped remainder after placing a rectangle in a free region.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SplitRule {
+    /// Split along the shorter leftover axis to keep the larger free rectangle intact.
+    ShorterLeftoverAxis,
+    /// Split along the longer leftover axis.
+    LongerLeftoverAxis,
+    /// Always make a horizontal cut first.
+    Horizontal,
+    /// Always make a vertical cut first.
+    Vertical,
+}
+
+impl Default for SplitRule {
+    fn default() -> SplitRule {
+        SplitRule::ShorterLeftoverAxis
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct SlotEntry {
+    generation: u32,
+    occupied: bool,
+    slot_rect: AtlasRect,
+    rect: AtlasRect,
+    rotated: bool,
+}
+
+/// Dynamic 2D guillotine rectangle bin packer supporting arbitrary aspect ratios, optional
+/// 90-degree clockwise rotation, individual [`Self::deallocate`] with fixpoint free-rectangle
+/// coalescing, and non-destructive [`Self::grow`].
+#[derive(Clone, Debug)]
+pub struct GuillotineAllocator {
+    width: u32,
+    height: u32,
+    options: AllocatorOptions,
+    heuristic: GuillotineHeuristic,
+    split_rule: SplitRule,
+    free_rects: Vec<AtlasRect>,
+    slots: Vec<SlotEntry>,
+    free_slots: Vec<u32>,
+    live_count: usize,
+    used_area: u64,
+}
+
+impl GuillotineAllocator {
+    /// Creates a new `width x height` guillotine allocator with default [`AllocatorOptions`]
+    /// (`padding = 1`, `extrude = 0`, `alignment = 1`, `allow_rotation = false`).
+    pub fn new(width: u32, height: u32) -> GuillotineAllocator {
+        GuillotineAllocator::with_options(width, height, AllocatorOptions::default())
+    }
+
+    /// Creates a new square `size x size` guillotine allocator with default [`AllocatorOptions`].
+    pub fn square(size: u32) -> GuillotineAllocator {
+        GuillotineAllocator::new(size, size)
+    }
+
+    /// Creates a new `width x height` guillotine allocator with custom [`AllocatorOptions`].
+    pub fn with_options(width: u32, height: u32, options: AllocatorOptions) -> GuillotineAllocator {
+        GuillotineAllocator::with_config(
+            width,
+            height,
+            options,
+            GuillotineHeuristic::default(),
+            SplitRule::default(),
+        )
+    }
+
+    /// Creates a new guillotine allocator with explicit placement heuristic and split rule.
+    pub fn with_config(
+        width: u32,
+        height: u32,
+        options: AllocatorOptions,
+        heuristic: GuillotineHeuristic,
+        split_rule: SplitRule,
+    ) -> GuillotineAllocator {
+        let mut alloc = GuillotineAllocator {
+            width,
+            height,
+            options,
+            heuristic,
+            split_rule,
+            free_rects: Vec::new(),
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            live_count: 0,
+            used_area: 0,
+        };
+        alloc.init_free_rect();
+        alloc
+    }
+
+    fn init_free_rect(&mut self) {
+        self.free_rects.clear();
+        let origin = self.options.origin_offset();
+        if self.width > origin && self.height > origin {
+            self.free_rects.push(AtlasRect::new(
+                origin,
+                origin,
+                self.width - origin,
+                self.height - origin,
+            ));
+        }
+    }
+
+    /// Atlas width in texels.
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Atlas height in texels.
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Atlas dimensions `(width, height)` in texels.
+    #[inline]
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Active layout options for this allocator.
+    #[inline]
+    pub fn options(&self) -> AllocatorOptions {
+        self.options
+    }
+
+    /// Number of currently live allocations.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.live_count
+    }
+
+    /// Returns `true` if there are no live allocations.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.live_count == 0
+    }
+
+    /// Total live content area (excluding padding and extrusion) in square texels.
+    #[inline]
+    pub fn used_area(&self) -> u64 {
+        self.used_area
+    }
+
+    /// Fraction of the atlas area currently occupied by live allocations (`0.0..=1.0`).
+    #[inline]
+    pub fn occupancy(&self) -> f32 {
+        let total = (self.width as f64) * (self.height as f64);
+        if total <= 0.0 {
+            0.0
+        } else {
+            ((self.used_area as f64) / total) as f32
+        }
+    }
+
+    /// Number of free rectangles currently tracked internally (useful for fragmentation
+    /// diagnostics).
+    #[inline]
+    pub fn free_rect_count(&self) -> usize {
+        self.free_rects.len()
+    }
+
+    /// Looks up a currently live allocation by its [`AllocId`].
+    pub fn get(&self, id: AllocId) -> Option<Allocation> {
+        let idx = id.index();
+        if idx >= self.slots.len() {
+            return None;
+        }
+        let slot = self.slots[idx];
+        if slot.occupied && slot.generation == id.generation() {
+            Some(Allocation {
+                id,
+                rect: slot.rect,
+                rotated: slot.rotated,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Allocates a `width x height` rectangle inside the atlas, returning `None` if no free
+    /// rectangle can accommodate it.
+    ///
+    /// When `options.allow_rotation` is `true` and `width != height`, the allocator evaluates both
+    /// upright and 90-degree clockwise orientations and picks the better fit.
+    pub fn allocate(&mut self, width: u32, height: u32) -> Option<Allocation> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let (slot_w, slot_h) = self.options.slot_size(width, height)?;
+        let can_rotate = self.options.allow_rotation && width != height;
+
+        let mut best_idx: Option<usize> = None;
+        let mut best_rotated = false;
+        let mut best_primary = u64::MAX;
+        let mut best_secondary = u64::MAX;
+
+        for (i, &fr) in self.free_rects.iter().enumerate() {
+            // Upright orientation
+            if slot_w <= fr.width && slot_h <= fr.height {
+                let (p, s) = score_fit(self.heuristic, fr, slot_w, slot_h);
+                if p < best_primary || (p == best_primary && s < best_secondary) {
+                    best_primary = p;
+                    best_secondary = s;
+                    best_idx = Some(i);
+                    best_rotated = false;
+                    if p == 0 && s == 0 {
+                        break;
+                    }
+                }
+            }
+            // Rotated 90 degrees clockwise
+            if can_rotate && slot_h <= fr.width && slot_w <= fr.height {
+                let (p, s) = score_fit(self.heuristic, fr, slot_h, slot_w);
+                if p < best_primary || (p == best_primary && s < best_secondary) {
+                    best_primary = p;
+                    best_secondary = s;
+                    best_idx = Some(i);
+                    best_rotated = true;
+                    if p == 0 && s == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let fi = best_idx?;
+        let fr = self.free_rects.swap_remove(fi);
+        let (placed_w, placed_h, content_w, content_h) = if best_rotated {
+            (slot_h, slot_w, height, width)
+        } else {
+            (slot_w, slot_h, width, height)
+        };
+
+        let rem_w = fr.width - placed_w;
+        let rem_h = fr.height - placed_h;
+        let split_horizontal = match self.split_rule {
+            SplitRule::ShorterLeftoverAxis => rem_w <= rem_h,
+            SplitRule::LongerLeftoverAxis => rem_w > rem_h,
+            SplitRule::Horizontal => true,
+            SplitRule::Vertical => false,
+        };
+
+        if split_horizontal {
+            // Right of placed rect (same height as placed rect)
+            if rem_w > 0 {
+                self.free_rects
+                    .push(AtlasRect::new(fr.x + placed_w, fr.y, rem_w, placed_h));
+            }
+            // Below placed rect (full free-rect width)
+            if rem_h > 0 {
+                self.free_rects
+                    .push(AtlasRect::new(fr.x, fr.y + placed_h, fr.width, rem_h));
+            }
+        } else {
+            // Below placed rect (same width as placed rect)
+            if rem_h > 0 {
+                self.free_rects
+                    .push(AtlasRect::new(fr.x, fr.y + placed_h, placed_w, rem_h));
+            }
+            // Right of placed rect (full free-rect height)
+            if rem_w > 0 {
+                self.free_rects
+                    .push(AtlasRect::new(fr.x + placed_w, fr.y, rem_w, fr.height));
+            }
+        }
+
+        let slot_rect = AtlasRect::new(fr.x, fr.y, placed_w, placed_h);
+        let inset = self.options.content_inset();
+        let rect = AtlasRect::new(fr.x + inset, fr.y + inset, content_w, content_h);
+        let id = self.insert_slot(slot_rect, rect, best_rotated);
+        Some(Allocation {
+            id,
+            rect,
+            rotated: best_rotated,
+        })
+    }
+
+    /// Frees a previously allocated rectangle and merges adjacent free rectangles to reduce
+    /// fragmentation.
+    ///
+    /// Returns `true` if `id` was live and freed, or `false` if `id` was invalid or already freed.
+    pub fn deallocate(&mut self, id: AllocId) -> bool {
+        let idx = id.index();
+        if idx >= self.slots.len() {
+            return false;
+        }
+        let slot = self.slots[idx];
+        if !slot.occupied || slot.generation != id.generation() {
+            return false;
+        }
+        self.slots[idx].occupied = false;
+        self.slots[idx].generation = slot.generation.wrapping_add(1);
+        self.free_slots.push(idx as u32);
+        self.live_count -= 1;
+        self.used_area -= slot.rect.area();
+
+        self.free_rects.push(slot.slot_rect);
+        self.merge_free_rects();
+        true
+    }
+
+    /// Monotonically grows the atlas to `new_width x new_height` without invalidating or moving
+    /// any existing allocations.
+    pub fn grow(&mut self, new_width: u32, new_height: u32) {
+        let target_w = new_width.max(self.width);
+        let target_h = new_height.max(self.height);
+        if target_w == self.width && target_h == self.height {
+            return;
+        }
+        let old_w = self.width;
+        let old_h = self.height;
+        let origin = self.options.origin_offset();
+
+        self.width = target_w;
+        self.height = target_h;
+
+        if self.live_count == 0 {
+            self.init_free_rect();
+            return;
+        }
+
+        let start_x = old_w.max(origin);
+        let start_y = old_h.max(origin);
+
+        // Right strip covering old height
+        if target_w > start_x && old_h > origin {
+            self.free_rects.push(AtlasRect::new(
+                start_x,
+                origin,
+                target_w - start_x,
+                old_h - origin,
+            ));
+        }
+        // Bottom strip covering full new width
+        if target_h > start_y && target_w > origin {
+            self.free_rects.push(AtlasRect::new(
+                origin,
+                start_y,
+                target_w - origin,
+                target_h - start_y,
+            ));
+        }
+        self.merge_free_rects();
+    }
+
+    /// Clears all allocations while keeping the current dimensions, options, and heuristics.
+    pub fn clear(&mut self) {
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if slot.occupied {
+                slot.occupied = false;
+                slot.generation = slot.generation.wrapping_add(1);
+                self.free_slots.push(i as u32);
+            }
+        }
+        self.live_count = 0;
+        self.used_area = 0;
+        self.init_free_rect();
+    }
+
+    /// Resizes the allocator to `new_width x new_height` and clears all existing allocations.
+    pub fn reset(&mut self, new_width: u32, new_height: u32) {
+        self.width = new_width;
+        self.height = new_height;
+        self.clear();
+    }
+
+    /// Collects all currently live allocations into a `Vec`.
+    pub fn allocations(&self) -> Vec<Allocation> {
+        let mut out = Vec::with_capacity(self.live_count);
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.occupied {
+                out.push(Allocation {
+                    id: AllocId::from_parts(i as u32, slot.generation),
+                    rect: slot.rect,
+                    rotated: slot.rotated,
+                });
+            }
+        }
+        out
+    }
+
+    fn merge_free_rects(&mut self) {
+        let mut merged = true;
+        while merged {
+            merged = false;
+            let mut i = 0;
+            while i < self.free_rects.len() {
+                let mut j = i + 1;
+                while j < self.free_rects.len() {
+                    let a = self.free_rects[i];
+                    let b = self.free_rects[j];
+                    if a.x == b.x && a.width == b.width {
+                        if a.y + a.height == b.y {
+                            self.free_rects[i].height += b.height;
+                            self.free_rects.swap_remove(j);
+                            merged = true;
+                            continue;
+                        } else if b.y + b.height == a.y {
+                            self.free_rects[i].y = b.y;
+                            self.free_rects[i].height += b.height;
+                            self.free_rects.swap_remove(j);
+                            merged = true;
+                            continue;
+                        }
+                    } else if a.y == b.y && a.height == b.height {
+                        if a.x + a.width == b.x {
+                            self.free_rects[i].width += b.width;
+                            self.free_rects.swap_remove(j);
+                            merged = true;
+                            continue;
+                        } else if b.x + b.width == a.x {
+                            self.free_rects[i].x = b.x;
+                            self.free_rects[i].width += b.width;
+                            self.free_rects.swap_remove(j);
+                            merged = true;
+                            continue;
+                        }
+                    }
+                    j += 1;
+                }
+                i += 1;
+            }
+        }
+    }
+
+    fn insert_slot(&mut self, slot_rect: AtlasRect, rect: AtlasRect, rotated: bool) -> AllocId {
+        self.live_count += 1;
+        self.used_area += rect.area();
+        if let Some(idx_u32) = self.free_slots.pop() {
+            let idx = idx_u32 as usize;
+            let gen = self.slots[idx].generation;
+            self.slots[idx] = SlotEntry {
+                generation: gen,
+                occupied: true,
+                slot_rect,
+                rect,
+                rotated,
+            };
+            AllocId::from_parts(idx_u32, gen)
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(SlotEntry {
+                generation: 1,
+                occupied: true,
+                slot_rect,
+                rect,
+                rotated,
+            });
+            AllocId::from_parts(idx, 1)
+        }
+    }
+}
+
+#[inline]
+fn score_fit(heuristic: GuillotineHeuristic, free: AtlasRect, w: u32, h: u32) -> (u64, u64) {
+    let dw = (free.width - w) as u64;
+    let dh = (free.height - h) as u64;
+    let short_side = if dw < dh { dw } else { dh };
+    let long_side = if dw > dh { dw } else { dh };
+    let area_waste = free.area() - (w as u64) * (h as u64);
+    match heuristic {
+        GuillotineHeuristic::BestShortSideFit => (short_side, long_side),
+        GuillotineHeuristic::BestLongSideFit => (long_side, short_side),
+        GuillotineHeuristic::BestAreaFit => (area_waste, short_side),
+    }
+}

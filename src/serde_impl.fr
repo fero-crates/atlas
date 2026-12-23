@@ -1,0 +1,329 @@
+//! Optional `serde` `Serialize` and `Deserialize` implementations for `atlas` types.
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::{
+    AllocId, Allocation, AllocatorOptions, AtlasManifest, AtlasPageInfo, AtlasRect, PackOptions,
+    PackedPage, SpriteEntry, UvRect,
+};
+
+#[derive(Serialize, Deserialize)]
+struct AtlasRectSerde {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+impl Serialize for AtlasRect {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        AtlasRectSerde {
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for AtlasRect {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<AtlasRect, D::Error> {
+        let v = AtlasRectSerde::deserialize(d)?;
+        Ok(AtlasRect::new(v.x, v.y, v.width, v.height))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct UvRectSerde {
+    u_min: f32,
+    v_min: f32,
+    u_max: f32,
+    v_max: f32,
+}
+
+impl Serialize for UvRect {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        UvRectSerde {
+            u_min: self.u_min,
+            v_min: self.v_min,
+            u_max: self.u_max,
+            v_max: self.v_max,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for UvRect {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<UvRect, D::Error> {
+        let v = UvRectSerde::deserialize(d)?;
+        Ok(UvRect::new(v.u_min, v.v_min, v.u_max, v.v_max))
+    }
+}
+
+impl Serialize for AllocId {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.raw().serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for AllocId {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<AllocId, D::Error> {
+        let raw = u64::deserialize(d)?;
+        Ok(AllocId::from_raw(raw))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct AllocationSerde {
+    id: AllocId,
+    rect: AtlasRect,
+    rotated: bool,
+}
+
+impl Serialize for Allocation {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        AllocationSerde {
+            id: self.id,
+            rect: self.rect,
+            rotated: self.rotated,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for Allocation {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Allocation, D::Error> {
+        let v = AllocationSerde::deserialize(d)?;
+        Ok(Allocation {
+            id: v.id,
+            rect: v.rect,
+            rotated: v.rotated,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct AllocatorOptionsSerde {
+    padding: u32,
+    extrude: u32,
+    alignment: u32,
+    allow_rotation: bool,
+}
+
+impl Serialize for AllocatorOptions {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        AllocatorOptionsSerde {
+            padding: self.padding,
+            extrude: self.extrude,
+            alignment: self.alignment,
+            allow_rotation: self.allow_rotation,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for AllocatorOptions {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<AllocatorOptions, D::Error> {
+        let v = AllocatorOptionsSerde::deserialize(d)?;
+        Ok(AllocatorOptions {
+            padding: v.padding,
+            extrude: v.extrude,
+            alignment: v.alignment,
+            allow_rotation: v.allow_rotation,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PackOptionsSerde {
+    min_width: u32,
+    min_height: u32,
+    max_width: u32,
+    max_height: u32,
+    power_of_two: bool,
+    square: bool,
+    padding: u32,
+    extrude: u32,
+    alignment: u32,
+    allow_rotation: bool,
+    max_pages: Option<usize>,
+}
+
+impl Serialize for PackOptions {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        PackOptionsSerde {
+            min_width: self.min_width,
+            min_height: self.min_height,
+            max_width: self.max_width,
+            max_height: self.max_height,
+            power_of_two: self.power_of_two,
+            square: self.square,
+            padding: self.padding,
+            extrude: self.extrude,
+            alignment: self.alignment,
+            allow_rotation: self.allow_rotation,
+            max_pages: self.max_pages,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for PackOptions {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<PackOptions, D::Error> {
+        let v = PackOptionsSerde::deserialize(d)?;
+        Ok(PackOptions {
+            min_width: v.min_width,
+            min_height: v.min_height,
+            max_width: v.max_width,
+            max_height: v.max_height,
+            power_of_two: v.power_of_two,
+            square: v.square,
+            padding: v.padding,
+            extrude: v.extrude,
+            alignment: v.alignment,
+            allow_rotation: v.allow_rotation,
+            max_pages: v.max_pages,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PackedPageSerde {
+    width: u32,
+    height: u32,
+    used_area: u64,
+    occupancy: f32,
+}
+
+impl Serialize for PackedPage {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        PackedPageSerde {
+            width: self.width,
+            height: self.height,
+            used_area: self.used_area,
+            occupancy: self.occupancy,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for PackedPage {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<PackedPage, D::Error> {
+        let v = PackedPageSerde::deserialize(d)?;
+        Ok(PackedPage {
+            width: v.width,
+            height: v.height,
+            used_area: v.used_area,
+            occupancy: v.occupancy,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct AtlasPageInfoSerde {
+    index: usize,
+    image: String,
+    width: u32,
+    height: u32,
+}
+
+impl Serialize for AtlasPageInfo {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        AtlasPageInfoSerde {
+            index: self.index,
+            image: self.image.clone(),
+            width: self.width,
+            height: self.height,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for AtlasPageInfo {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<AtlasPageInfo, D::Error> {
+        let v = AtlasPageInfoSerde::deserialize(d)?;
+        Ok(AtlasPageInfo {
+            index: v.index,
+            image: v.image,
+            width: v.width,
+            height: v.height,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SpriteEntrySerde {
+    name: String,
+    page: usize,
+    rect: AtlasRect,
+    rotated: bool,
+    uv: UvRect,
+    source_width: u32,
+    source_height: u32,
+    trim_x: u32,
+    trim_y: u32,
+}
+
+impl Serialize for SpriteEntry {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        SpriteEntrySerde {
+            name: self.name.clone(),
+            page: self.page,
+            rect: self.rect,
+            rotated: self.rotated,
+            uv: self.uv,
+            source_width: self.source_width,
+            source_height: self.source_height,
+            trim_x: self.trim_x,
+            trim_y: self.trim_y,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for SpriteEntry {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<SpriteEntry, D::Error> {
+        let v = SpriteEntrySerde::deserialize(d)?;
+        Ok(SpriteEntry {
+            name: v.name,
+            page: v.page,
+            rect: v.rect,
+            rotated: v.rotated,
+            uv: v.uv,
+            source_width: v.source_width,
+            source_height: v.source_height,
+            trim_x: v.trim_x,
+            trim_y: v.trim_y,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct AtlasManifestSerde {
+    version: u32,
+    pages: Vec<AtlasPageInfo>,
+    sprites: Vec<SpriteEntry>,
+}
+
+impl Serialize for AtlasManifest {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        AtlasManifestSerde {
+            version: self.version,
+            pages: self.pages.clone(),
+            sprites: self.sprites.clone(),
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for AtlasManifest {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<AtlasManifest, D::Error> {
+        let v = AtlasManifestSerde::deserialize(d)?;
+        Ok(AtlasManifest {
+            version: v.version,
+            pages: v.pages,
+            sprites: v.sprites,
+        })
+    }
+}

@@ -1,0 +1,31 @@
+[package]
+name = "atlas"
+version = "0.1.0"
+description = "Zero-dependency 2D texture atlas packing (dynamic shelf & guillotine allocators, offline sprite-sheet packer, CLI tool) with optional GPU and serde support"
+license = "MIT"
+repository = "https://github.com/fero-crates/atlas"
+authors = ["Fero Contributors"]
+categories = ["graphics", "game-development", "algorithms", "command-line-utilities"]
+keywords = ["atlas", "texture-atlas", "bin-packing", "spritesheet", "rect-pack"]
+
+[dependencies]
+gpu = { version = "0.3.3", optional = true }
+serde = { version = "0.1.5", optional = true }
+
+[bin."atlas-pack".dependencies]
+cli = "0.1.6"
+image = "0.2.2"
+json = "0.1.6"
+serde = "0.1.5"
+
+[dev-dependencies]
+json = "0.1.6"
+tempfile = "0.1.2"
+
+[features]
+default = []
+gpu = ["dep:gpu"]
+serde = ["dep:serde"]
+
+[doc]
+all-features = true

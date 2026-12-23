@@ -1,0 +1,655 @@
+//! Command-line offline sprite-sheet and 2D texture atlas packer.
+
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+    process,
+};
+
+use atlas::{
+    AtlasManifest, AtlasPageInfo, AtlasRect, BlitPlacement, BlitSource, BlitTarget, PackItem,
+    PackOptions, SpriteEntry, UvRect, blit_subimage, pack_rects,
+};
+use cli::Parser;
+use image::{ColorType, Image, ImageFormat};
+use serde::{Deserialize, Serialize};
+
+/// Pack sprite images into compact 2D texture atlas sheets and a JSON manifest.
+#[derive(Parser, Debug)]
+#[command(name = "atlas-pack", version = "0.1.0")]
+struct Args {
+    /// Output directory for generated atlas images and manifest JSON
+    #[arg(short = 'o', long = "output", default_value = ".")]
+    output: String,
+
+    /// Base filename for atlas images and manifest (e.g. "sprites" -> sprites.png + sprites.json)
+    #[arg(short = 'n', long = "name", default_value = "atlas")]
+    name: String,
+
+    /// Output image format: png, webp, qoi, bmp, tga
+    #[arg(short = 'f', long = "format", default_value = "png")]
+    format: String,
+
+    /// Maximum atlas page width in pixels
+    #[arg(long = "max-width", default_value = "4096")]
+    max_width: u32,
+
+    /// Maximum atlas page height in pixels
+    #[arg(long = "max-height", default_value = "4096")]
+    max_height: u32,
+
+    /// Minimum atlas page width in pixels
+    #[arg(long = "min-width", default_value = "64")]
+    min_width: u32,
+
+    /// Minimum atlas page height in pixels
+    #[arg(long = "min-height", default_value = "64")]
+    min_height: u32,
+
+    /// Empty gutter in pixels between adjacent sprites and along outer edges
+    #[arg(short = 'p', long = "padding", default_value = "1")]
+    padding: u32,
+
+    /// Extrude edge pixels outward on all four sides to prevent bilinear/mipmap bleed
+    #[arg(short = 'e', long = "extrude", default_value = "0")]
+    extrude: u32,
+
+    /// Coordinate and slot alignment in pixels (e.g. 4 for BCn/ASTC compressed textures)
+    #[arg(short = 'a', long = "alignment", default_value = "1")]
+    alignment: u32,
+
+    /// Allow 90-degree clockwise rotation for tighter packing
+    #[arg(long = "rotate")]
+    rotate: bool,
+
+    /// Trim fully transparent margins around each sprite (records source size and trim offsets)
+    #[arg(long = "trim")]
+    trim: bool,
+
+    /// Disable power-of-two page dimensions (pack tightly to content bounds)
+    #[arg(long = "no-pot")]
+    no_pot: bool,
+
+    /// Force square atlas pages (width == height)
+    #[arg(long = "square")]
+    square: bool,
+
+    /// Optional maximum number of output pages
+    #[arg(long = "max-pages")]
+    max_pages: Option<usize>,
+
+    /// Emit compact (minified) JSON manifest instead of pretty-printed JSON
+    #[arg(long = "compact")]
+    compact: bool,
+
+    /// Suppress summary output on stdout
+    #[arg(short = 'q', long = "quiet")]
+    quiet: bool,
+
+    /// Input image files or directories (directories are scanned recursively)
+    inputs: Vec<String>,
+}
+
+// Local serde mirror types with identical schema to `atlas`'s optional `serde` feature,
+// so `atlas-pack` works out-of-the-box with `atlas`'s default zero-dependency feature set.
+#[derive(Serialize, Deserialize)]
+struct RectJson {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct UvJson {
+    u_min: f32,
+    v_min: f32,
+    u_max: f32,
+    v_max: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PageJson {
+    index: usize,
+    image: String,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SpriteJson {
+    name: String,
+    page: usize,
+    rect: RectJson,
+    rotated: bool,
+    uv: UvJson,
+    source_width: u32,
+    source_height: u32,
+    trim_x: u32,
+    trim_y: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ManifestJson {
+    version: u32,
+    pages: Vec<PageJson>,
+    sprites: Vec<SpriteJson>,
+}
+
+impl ManifestJson {
+    fn from_manifest(m: &AtlasManifest) -> ManifestJson {
+        ManifestJson {
+            version: m.version,
+            pages: m
+                .pages
+                .iter()
+                .map(|p| PageJson {
+                    index: p.index,
+                    image: p.image.clone(),
+                    width: p.width,
+                    height: p.height,
+                })
+                .collect(),
+            sprites: m
+                .sprites
+                .iter()
+                .map(|s| SpriteJson {
+                    name: s.name.clone(),
+                    page: s.page,
+                    rect: RectJson {
+                        x: s.rect.x,
+                        y: s.rect.y,
+                        width: s.rect.width,
+                        height: s.rect.height,
+                    },
+                    rotated: s.rotated,
+                    uv: UvJson {
+                        u_min: s.uv.u_min,
+                        v_min: s.uv.v_min,
+                        u_max: s.uv.u_max,
+                        v_max: s.uv.v_max,
+                    },
+                    source_width: s.source_width,
+                    source_height: s.source_height,
+                    trim_x: s.trim_x,
+                    trim_y: s.trim_y,
+                })
+                .collect(),
+        }
+    }
+
+    #[cfg(test)]
+    fn into_manifest(self) -> AtlasManifest {
+        AtlasManifest {
+            version: self.version,
+            pages: self
+                .pages
+                .into_iter()
+                .map(|p| AtlasPageInfo {
+                    index: p.index,
+                    image: p.image,
+                    width: p.width,
+                    height: p.height,
+                })
+                .collect(),
+            sprites: self
+                .sprites
+                .into_iter()
+                .map(|s| SpriteEntry {
+                    name: s.name,
+                    page: s.page,
+                    rect: AtlasRect::new(s.rect.x, s.rect.y, s.rect.width, s.rect.height),
+                    rotated: s.rotated,
+                    uv: UvRect::new(s.uv.u_min, s.uv.v_min, s.uv.u_max, s.uv.v_max),
+                    source_width: s.source_width,
+                    source_height: s.source_height,
+                    trim_x: s.trim_x,
+                    trim_y: s.trim_y,
+                })
+                .collect(),
+        }
+    }
+}
+
+struct LoadedSprite {
+    name: String,
+    rgba: Image,
+    source_width: u32,
+    source_height: u32,
+    trim_x: u32,
+    trim_y: u32,
+}
+
+fn main() {
+    let args = Args::parse();
+    if let Err(err) = run(&args) {
+        eprintln!("atlas-pack: error: {}", err);
+        process::exit(1);
+    }
+}
+
+fn parse_output_format(s: &str) -> Result<(ImageFormat, &'static str), String> {
+    match s.to_ascii_lowercase().as_str() {
+        "png" => Ok((ImageFormat::Png, "png")),
+        "webp" => Ok((ImageFormat::WebP, "webp")),
+        "qoi" => Ok((ImageFormat::Qoi, "qoi")),
+        "bmp" => Ok((ImageFormat::Bmp, "bmp")),
+        "tga" => Ok((ImageFormat::Tga, "tga")),
+        other => Err(format!(
+            "unsupported output format '{}' (expected: png, webp, qoi, bmp, tga)",
+            other
+        )),
+    }
+}
+
+fn is_supported_input_image(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "qoi" | "bmp" | "tga" | "ppm" | "pgm" | "pnm"
+    )
+}
+
+fn collect_input_files(inputs: &[String]) -> Result<Vec<(String, PathBuf)>, String> {
+    if inputs.is_empty() {
+        return Err("no input files or directories provided".to_string());
+    }
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for raw in inputs.iter() {
+        let p = PathBuf::from(raw.as_str());
+        let meta =
+            fs::metadata(&p).map_err(|e| format!("cannot read input '{}': {}", p.display(), e))?;
+        if meta.is_dir() {
+            let mut dir_files: Vec<PathBuf> = Vec::new();
+            walk_dir(&p, &mut dir_files)?;
+            dir_files.sort();
+            for file in dir_files {
+                let rel = file.strip_prefix(&p).unwrap_or_else(|_| file.as_path());
+                let key = sprite_key_from_rel_path(rel);
+                out.push((key, file));
+            }
+        } else {
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sprite")
+                .to_string();
+            out.push((stem, p));
+        }
+    }
+
+    let mut seen: HashSet<String> = HashSet::new();
+    for entry in out.iter_mut() {
+        let base = entry.0.clone();
+        if !seen.insert(base.clone()) {
+            let mut n = 1u32;
+            loop {
+                let cand = format!("{}_{}", base, n);
+                if seen.insert(cand.clone()) {
+                    entry.0 = cand;
+                    break;
+                }
+                n += 1;
+            }
+        }
+    }
+
+    if out.is_empty() {
+        return Err("no supported image files found in inputs".to_string());
+    }
+    Ok(out)
+}
+
+fn walk_dir(dir: &Path, files: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries =
+        fs::read_dir(dir).map_err(|e| format!("failed to read dir '{}': {}", dir.display(), e))?;
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("failed to read entry in '{}': {}", dir.display(), e))?;
+        let path = entry.path();
+        if path.is_dir() {
+            subdirs.push(path);
+        } else if is_supported_input_image(&path) {
+            files.push(path);
+        }
+    }
+    subdirs.sort();
+    for sub in subdirs {
+        walk_dir(&sub, files)?;
+    }
+    Ok(())
+}
+
+fn sprite_key_from_rel_path(rel: &Path) -> String {
+    let without_ext = rel.with_extension("");
+    without_ext.to_str().unwrap_or("sprite").replace('\\', "/")
+}
+
+fn trim_bounds_rgba(img: &Image) -> Option<(u32, u32, u32, u32)> {
+    let w = img.width();
+    let h = img.height();
+    let bytes = img.as_bytes();
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut found = false;
+
+    for y in 0..h {
+        let row = (y as usize) * (w as usize) * 4;
+        for x in 0..w {
+            let a = bytes[row + (x as usize) * 4 + 3];
+            if a > 0 {
+                found = true;
+                if x < min_x {
+                    min_x = x;
+                }
+                if y < min_y {
+                    min_y = y;
+                }
+                if x > max_x {
+                    max_x = x;
+                }
+                if y > max_y {
+                    max_y = y;
+                }
+            }
+        }
+    }
+
+    if !found {
+        None
+    } else {
+        Some((min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+    }
+}
+
+fn load_sprite(name: String, path: &Path, trim: bool) -> Result<LoadedSprite, String> {
+    let decoded =
+        image::open(path).map_err(|e| format!("failed to decode '{}': {}", path.display(), e))?;
+    let rgba = if decoded.color() == ColorType::Rgba8 {
+        decoded
+    } else {
+        decoded.to_rgba8()
+    };
+    let source_width = rgba.width();
+    let source_height = rgba.height();
+
+    if !trim {
+        return Ok(LoadedSprite {
+            name,
+            rgba,
+            source_width,
+            source_height,
+            trim_x: 0,
+            trim_y: 0,
+        });
+    }
+
+    match trim_bounds_rgba(&rgba) {
+        Some((tx, ty, tw, th)) => {
+            let cropped = rgba
+                .crop(tx, ty, tw, th)
+                .map_err(|e| format!("failed to trim '{}': {}", path.display(), e))?;
+            Ok(LoadedSprite {
+                name,
+                rgba: cropped,
+                source_width,
+                source_height,
+                trim_x: tx,
+                trim_y: ty,
+            })
+        }
+        None => Ok(LoadedSprite {
+            name,
+            rgba: Image::new(1, 1, ColorType::Rgba8),
+            source_width,
+            source_height,
+            trim_x: 0,
+            trim_y: 0,
+        }),
+    }
+}
+
+fn run(args: &Args) -> Result<AtlasManifest, String> {
+    let (out_fmt, ext) = parse_output_format(args.format.as_str())?;
+    let files = collect_input_files(&args.inputs)?;
+
+    let mut sprites: Vec<LoadedSprite> = Vec::with_capacity(files.len());
+    let mut pack_items: Vec<PackItem<usize>> = Vec::with_capacity(files.len());
+    for (i, (name, path)) in files.into_iter().enumerate() {
+        let sp = load_sprite(name, &path, args.trim)?;
+        pack_items.push(PackItem::new(i, sp.rgba.width(), sp.rgba.height()));
+        sprites.push(sp);
+    }
+
+    let opts = PackOptions {
+        min_width: args.min_width,
+        min_height: args.min_height,
+        max_width: args.max_width,
+        max_height: args.max_height,
+        power_of_two: !args.no_pot,
+        square: args.square,
+        padding: args.padding,
+        extrude: args.extrude,
+        alignment: args.alignment,
+        allow_rotation: args.rotate,
+        max_pages: args.max_pages,
+    };
+
+    let packed = pack_rects(&pack_items, &opts);
+    if !packed.rejected.is_empty() {
+        let names: Vec<String> = packed
+            .rejected
+            .iter()
+            .map(|r| {
+                let sp = &sprites[r.key];
+                format!("{} ({}x{})", sp.name, r.width, r.height)
+            })
+            .collect();
+        return Err(format!(
+            "{} sprite(s) could not fit within {}x{} (max_pages={:?}): {}",
+            names.len(),
+            opts.max_width,
+            opts.max_height,
+            opts.max_pages,
+            names.join(", ")
+        ));
+    }
+
+    let out_dir = PathBuf::from(args.output.as_str());
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed to create output dir '{}': {}", out_dir.display(), e))?;
+
+    let multi_page = packed.pages.len() > 1;
+    let mut page_images: Vec<Image> = Vec::with_capacity(packed.pages.len());
+    let mut manifest = AtlasManifest::new();
+
+    for (idx, page) in packed.pages.iter().enumerate() {
+        let filename = if multi_page {
+            format!("{}_{}.{}", args.name, idx, ext)
+        } else {
+            format!("{}.{}", args.name, ext)
+        };
+        page_images.push(Image::new(page.width, page.height, ColorType::Rgba8));
+        manifest.pages.push(AtlasPageInfo {
+            index: idx,
+            image: filename,
+            width: page.width,
+            height: page.height,
+        });
+    }
+
+    for item in packed.items.iter() {
+        let sp = &sprites[item.key];
+        let page_img = &mut page_images[item.page];
+        let pw = page_img.width();
+        let ph = page_img.height();
+        let src_view = BlitSource {
+            pixels: sp.rgba.as_bytes(),
+            width: sp.rgba.width(),
+            height: sp.rgba.height(),
+        };
+        let mut dst_view = BlitTarget {
+            pixels: page_img.as_bytes_mut(),
+            width: pw,
+            height: ph,
+            bytes_per_pixel: 4,
+        };
+        blit_subimage(
+            &mut dst_view,
+            &src_view,
+            BlitPlacement {
+                dst_x: item.rect.x,
+                dst_y: item.rect.y,
+                rotated: item.rotated,
+                extrude: opts.extrude,
+            },
+        );
+        manifest.sprites.push(SpriteEntry {
+            name: sp.name.clone(),
+            page: item.page,
+            rect: item.rect,
+            rotated: item.rotated,
+            uv: item.uv,
+            source_width: sp.source_width,
+            source_height: sp.source_height,
+            trim_x: sp.trim_x,
+            trim_y: sp.trim_y,
+        });
+    }
+
+    manifest.sprites.sort_by(|a, b| a.name.cmp(&b.name));
+
+    for (idx, page_img) in page_images.iter().enumerate() {
+        let page_path = out_dir.join(manifest.pages[idx].image.as_str());
+        page_img
+            .save_with_format(&page_path, out_fmt)
+            .map_err(|e| format!("failed to write '{}': {}", page_path.display(), e))?;
+    }
+
+    let wire = ManifestJson::from_manifest(&manifest);
+    let manifest_json = if args.compact {
+        json::to_string(&wire)
+    } else {
+        json::to_string_pretty(&wire)
+    }
+    .map_err(|e| format!("failed to serialize manifest JSON: {}", e))?;
+
+    let manifest_path = out_dir.join(format!("{}.json", args.name));
+    fs::write(&manifest_path, manifest_json.as_bytes())
+        .map_err(|e| format!("failed to write '{}': {}", manifest_path.display(), e))?;
+
+    if !args.quiet {
+        println!(
+            "Packed {} sprite(s) into {} page(s) -> {}",
+            manifest.sprites.len(),
+            manifest.pages.len(),
+            manifest_path.display()
+        );
+        for (i, page) in packed.pages.iter().enumerate() {
+            println!(
+                "  [{}] {} ({}x{}, {:.1}% used)",
+                i,
+                manifest.pages[i].image,
+                page.width,
+                page.height,
+                page.occupancy * 100.0
+            );
+        }
+    }
+
+    Ok(manifest)
+}
+
+#[cfg(all(test, feature = "serde"))]
+fn verify_direct_manifest(raw_json: &str, expected: &AtlasManifest) {
+    let direct: AtlasManifest = json::from_str(raw_json).unwrap();
+    assert_eq!(&direct, expected);
+}
+
+#[cfg(all(test, not(feature = "serde")))]
+fn verify_direct_manifest(_raw_json: &str, _expected: &AtlasManifest) {}
+
+#[test]
+fn test_trim_bounds_rgba() {
+    let mut img = Image::new(10, 8, ColorType::Rgba8);
+    assert_eq!(trim_bounds_rgba(&img), None);
+    img.put_pixel_rgba(3, 2, [255, 0, 0, 255]);
+    img.put_pixel_rgba(7, 5, [0, 255, 0, 128]);
+    assert_eq!(trim_bounds_rgba(&img), Some((3, 2, 5, 4)));
+}
+
+#[test]
+fn test_end_to_end_pack_directory_trim_extrude_and_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let in_dir = tmp.path().join("sprites");
+    let sub_dir = in_dir.join("ui");
+    let out_dir = tmp.path().join("out");
+    fs::create_dir_all(&sub_dir).unwrap();
+
+    let mut s1 = Image::new(16, 16, ColorType::Rgba8);
+    for y in 4..12 {
+        for x in 4..12 {
+            s1.put_pixel_rgba(x, y, [220, 40, 30, 255]);
+        }
+    }
+    s1.save(&in_dir.join("hero.png")).unwrap();
+
+    let s2 = Image::from_rgba_fill(24, 12, ColorType::Rgba8, [30, 90, 240, 255]);
+    s2.save(&sub_dir.join("button.png")).unwrap();
+
+    let args = Args::parse_from([
+        "atlas-pack",
+        "-o",
+        out_dir.to_str().unwrap(),
+        "-n",
+        "game",
+        "--trim",
+        "--extrude",
+        "1",
+        "--rotate",
+        "--quiet",
+        in_dir.to_str().unwrap(),
+    ]);
+
+    let manifest = run(&args).unwrap();
+    assert_eq!(manifest.pages.len(), 1);
+    assert_eq!(manifest.sprites.len(), 2);
+
+    let raw_json = fs::read_to_string(&out_dir.join("game.json")).unwrap();
+    let loaded = json::from_str::<ManifestJson>(&raw_json)
+        .unwrap()
+        .into_manifest();
+    assert_eq!(loaded, manifest);
+
+    verify_direct_manifest(&raw_json, &manifest);
+
+    let hero = loaded.get("hero").unwrap();
+    assert_eq!(hero.source_width, 16);
+    assert_eq!(hero.source_height, 16);
+    assert_eq!(hero.trim_x, 4);
+    assert_eq!(hero.trim_y, 4);
+    assert_eq!(hero.rect.width, 8);
+    assert_eq!(hero.rect.height, 8);
+
+    let btn = loaded.get("ui/button").unwrap();
+    assert_eq!(btn.source_width, 24);
+    assert_eq!(btn.source_height, 12);
+
+    let sheet = image::open(&out_dir.join("game.png")).unwrap();
+    assert_eq!(sheet.width(), loaded.pages[0].width);
+    assert_eq!(sheet.height(), loaded.pages[0].height);
+    assert_eq!(
+        sheet.get_pixel_rgba(hero.rect.x, hero.rect.y),
+        [220, 40, 30, 255]
+    );
+    assert_eq!(
+        sheet.get_pixel_rgba(hero.rect.x - 1, hero.rect.y - 1),
+        [220, 40, 30, 255]
+    );
+}

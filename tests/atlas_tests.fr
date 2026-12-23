@@ -1,0 +1,472 @@
+//! Integration tests for `atlas`: ShelfAllocator, GuillotineAllocator, batch `pack_rects`,
+//! pixel blitting + rotation + border extrusion, optional `serde`, and optional `gpu` upload/grow.
+
+use atlas::{
+    AllocatorOptions, AtlasManifest, AtlasPageInfo, AtlasRect, BlitPlacement, BlitSource,
+    BlitTarget, GuillotineAllocator, GuillotineHeuristic, PackItem, PackOptions, ShelfAllocator,
+    SplitRule, SpriteEntry, UvRect, blit_subimage, extrude_packed_patch, pack_rects,
+};
+
+fn assert_no_overlaps(rects: &[AtlasRect], width: u32, height: u32, extrude: u32) {
+    for (i, &a) in rects.iter().enumerate() {
+        assert!(!a.is_empty());
+        assert!(a.x >= extrude);
+        assert!(a.y >= extrude);
+        assert!(a.max_x() + extrude <= width);
+        assert!(a.max_y() + extrude <= height);
+        let ea = AtlasRect::new(
+            a.x - extrude,
+            a.y - extrude,
+            a.width + extrude * 2,
+            a.height + extrude * 2,
+        );
+        for (j, &b) in rects.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let eb = AtlasRect::new(
+                b.x - extrude,
+                b.y - extrude,
+                b.width + extrude * 2,
+                b.height + extrude * 2,
+            );
+            assert!(!ea.intersects(eb), "overlap between {:?} and {:?}", a, b);
+        }
+    }
+}
+
+#[test]
+fn shelf_alloc_dealloc_coalesce_and_grow() {
+    let mut alloc = ShelfAllocator::with_options(
+        128,
+        64,
+        AllocatorOptions {
+            padding: 1,
+            extrude: 0,
+            alignment: 1,
+            allow_rotation: false,
+        },
+    );
+    assert_eq!(alloc.size(), (128, 64));
+    assert!(alloc.is_empty());
+    assert!(alloc.allocate(0, 16).is_none());
+
+    let a = alloc.allocate(40, 20).unwrap();
+    let b = alloc.allocate(40, 20).unwrap();
+    let c = alloc.allocate(40, 20).unwrap();
+    assert_eq!(alloc.len(), 3);
+    assert_eq!(alloc.get(b.id), Some(b));
+
+    // Freeing a and b coalesces into an 82-wide span that can hold an 80x20 rect!
+    assert!(alloc.deallocate(a.id));
+    assert!(!alloc.deallocate(a.id)); // stale handle rejected
+    assert_eq!(alloc.get(a.id), None);
+    assert!(alloc.deallocate(b.id));
+    assert_eq!(alloc.len(), 1);
+
+    let big = alloc.allocate(80, 20).unwrap();
+    assert_eq!(big.rect.x, a.rect.x);
+    assert_eq!(big.rect.y, a.rect.y);
+
+    // Grow non-destructively in both dimensions
+    alloc.grow(256, 128);
+    assert_eq!(alloc.size(), (256, 128));
+    assert_eq!(alloc.get(c.id), Some(c));
+    assert_eq!(alloc.get(big.id), Some(big));
+
+    let extra = alloc.allocate(120, 20).unwrap();
+    let extra_row = alloc.allocate(200, 60).unwrap();
+    let all: Vec<AtlasRect> = alloc.allocations().iter().map(|x| x.rect).collect();
+    assert_eq!(all.len(), 4);
+    assert_no_overlaps(&all, alloc.width(), alloc.height(), 0);
+    assert!(extra.rect.x >= 120);
+    assert!(extra_row.rect.y >= 20);
+
+    // Freeing everything reclaims trailing shelves so full height is reusable
+    for item in alloc.allocations() {
+        assert!(alloc.deallocate(item.id));
+    }
+    assert!(alloc.is_empty());
+    assert_eq!(alloc.used_area(), 0);
+    let huge = alloc.allocate(250, 120).unwrap();
+    assert_eq!(huge.rect.width, 250);
+    assert_eq!(huge.rect.height, 120);
+}
+
+#[test]
+fn shelf_alignment_and_extrude() {
+    let opts = AllocatorOptions {
+        padding: 0,
+        extrude: 2,
+        alignment: 4,
+        allow_rotation: false,
+    };
+    let mut alloc = ShelfAllocator::with_options(256, 128, opts);
+    let mut rects = Vec::new();
+    for i in 0..24u32 {
+        let w = 13 + (i % 7) * 5;
+        let h = 11 + (i % 5) * 3;
+        let a = alloc.allocate(w, h).unwrap();
+        assert_eq!((a.rect.x - opts.extrude) % 4, 0);
+        assert_eq!((a.rect.y - opts.extrude) % 4, 0);
+        rects.push(a.rect);
+    }
+    assert_no_overlaps(&rects, alloc.width(), alloc.height(), opts.extrude);
+}
+
+#[test]
+fn guillotine_rotation_dealloc_merge_and_grow() {
+    let opts = AllocatorOptions {
+        padding: 1,
+        extrude: 1,
+        alignment: 1,
+        allow_rotation: true,
+    };
+    let mut alloc = GuillotineAllocator::with_config(
+        128,
+        64,
+        opts,
+        GuillotineHeuristic::BestShortSideFit,
+        SplitRule::ShorterLeftoverAxis,
+    );
+
+    // A 50x110 rect can only fit into 128x64 when rotated 90 degrees!
+    let tall = alloc.allocate(50, 110).unwrap();
+    assert!(tall.rotated);
+    assert_eq!(tall.rect.width, 110);
+    assert_eq!(tall.rect.height, 50);
+
+    assert!(alloc.deallocate(tall.id));
+    assert!(!alloc.deallocate(tall.id));
+    assert_eq!(alloc.len(), 0);
+    // Free rects should coalesce back to 1 full free rectangle
+    assert_eq!(alloc.free_rect_count(), 1);
+
+    // Pack mixed sizes, free half, verify coalescing + re-allocation
+    let mut ids = Vec::new();
+    for i in 0..12u32 {
+        let w = 12 + (i % 4) * 8;
+        let h = 10 + (i % 3) * 7;
+        if let Some(a) = alloc.allocate(w, h) {
+            ids.push(a);
+        }
+    }
+    assert!(ids.len() >= 8);
+    let rects: Vec<AtlasRect> = ids.iter().map(|a| a.rect).collect();
+    assert_no_overlaps(&rects, alloc.width(), alloc.height(), opts.extrude);
+
+    // Grow and allocate a huge new item while preserving old ones
+    alloc.grow(256, 256);
+    for a in ids.iter() {
+        assert_eq!(alloc.get(a.id), Some(*a));
+    }
+    let big = alloc.allocate(180, 140).unwrap();
+    let all_rects: Vec<AtlasRect> = alloc.allocations().iter().map(|a| a.rect).collect();
+    assert_no_overlaps(&all_rects, alloc.width(), alloc.height(), opts.extrude);
+    assert_eq!(alloc.get(big.id), Some(big));
+}
+
+#[test]
+fn batch_pack_single_and_multi_page() {
+    let mut items = Vec::new();
+    for i in 0..40u32 {
+        let w = 16 + ((i * 37) % 80);
+        let h = 16 + ((i * 53) % 64);
+        items.push(PackItem::new(format!("sprite_{}", i), w, h));
+    }
+
+    let opts = PackOptions {
+        min_width: 64,
+        min_height: 64,
+        max_width: 512,
+        max_height: 512,
+        power_of_two: true,
+        square: false,
+        padding: 1,
+        extrude: 1,
+        alignment: 1,
+        allow_rotation: true,
+        max_pages: None,
+    };
+    let res = pack_rects(&items, &opts);
+    assert!(res.rejected.is_empty());
+    assert_eq!(res.items.len(), items.len());
+    assert!(res.pages.len() >= 1);
+
+    for (pi, page) in res.pages.iter().enumerate() {
+        assert!(page.width.is_power_of_two());
+        assert!(page.height.is_power_of_two());
+        assert!(page.occupancy > 0.0 && page.occupancy <= 1.0);
+        let page_rects: Vec<AtlasRect> = res
+            .items
+            .iter()
+            .filter(|it| it.page == pi)
+            .map(|it| it.rect)
+            .collect();
+        assert_no_overlaps(&page_rects, page.width, page.height, opts.extrude);
+    }
+
+    // Multi-page spill when max size is small
+    let small_opts = PackOptions {
+        min_width: 64,
+        min_height: 64,
+        max_width: 128,
+        max_height: 128,
+        power_of_two: true,
+        square: true,
+        padding: 1,
+        extrude: 0,
+        alignment: 1,
+        allow_rotation: false,
+        max_pages: None,
+    };
+    let multi = pack_rects(&items, &small_opts);
+    assert!(multi.rejected.is_empty());
+    assert!(multi.pages.len() > 1);
+    assert_eq!(multi.items.len(), items.len());
+
+    // Oversized item ends up in rejected
+    let oversized = [
+        PackItem::new("giant", 1024, 1024),
+        PackItem::new("ok", 32, 32),
+    ];
+    let rej_res = pack_rects(&oversized, &small_opts);
+    assert_eq!(rej_res.items.len(), 1);
+    assert_eq!(rej_res.rejected.len(), 1);
+    assert_eq!(rej_res.rejected[0].key, "giant");
+}
+
+#[test]
+fn uv_and_inset_math() {
+    let r = AtlasRect::new(16, 32, 64, 128);
+    let uv = r.uv(256, 256);
+    assert!((uv.u_min - 0.0625).abs() < 1e-6);
+    assert!((uv.v_min - 0.125).abs() < 1e-6);
+    assert!((uv.u_max - 0.3125).abs() < 1e-6);
+    assert!((uv.v_max - 0.625).abs() < 1e-6);
+
+    let inset = r.uv_inset(256, 256, 0.5);
+    assert!(inset.u_min > uv.u_min);
+    assert!(inset.u_max < uv.u_max);
+    assert!(inset.v_min > uv.v_min);
+    assert!(inset.v_max < uv.v_max);
+}
+
+#[test]
+fn blit_extrude_and_rotation_90_cw() {
+    // 2x3 RGBA source:
+    // (0,0)=10, (1,0)=20
+    // (0,1)=30, (1,1)=40
+    // (0,2)=50, (1,2)=60
+    let src: Vec<u8> = vec![
+        10, 0, 0, 255, 20, 0, 0, 255,
+        30, 0, 0, 255, 40, 0, 0, 255,
+        50, 0, 0, 255, 60, 0, 0, 255,
+    ];
+
+    // Upright with extrude = 1 into 6x7 canvas at (2, 2)
+    let mut dst = vec![0u8; 6 * 7 * 4];
+    let src_view = BlitSource {
+        pixels: &src,
+        width: 2,
+        height: 3,
+    };
+    let mut dst_view = BlitTarget {
+        pixels: &mut dst,
+        width: 6,
+        height: 7,
+        bytes_per_pixel: 4,
+    };
+    blit_subimage(
+        &mut dst_view,
+        &src_view,
+        BlitPlacement {
+            dst_x: 2,
+            dst_y: 2,
+            rotated: false,
+            extrude: 1,
+        },
+    );
+    let px = |buf: &[u8], w: usize, x: usize, y: usize| -> u8 { buf[(y * w + x) * 4] };
+    assert_eq!(px(&dst, 6, 2, 2), 10);
+    assert_eq!(px(&dst, 6, 3, 2), 20);
+    assert_eq!(px(&dst, 6, 2, 4), 50);
+    assert_eq!(px(&dst, 6, 3, 4), 60);
+    // Top-left extruded corner equals (0,0) = 10; bottom-right extruded corner equals (1,2) = 60
+    assert_eq!(px(&dst, 6, 1, 1), 10);
+    assert_eq!(px(&dst, 6, 4, 5), 60);
+
+    // 90 degrees clockwise rotation into packed extruded patch:
+    // Rotated dimensions = 3x2, with extrude = 1 => 5x4 patch
+    // (0,0)=10 -> (2,0); (1,0)=20 -> (2,1); (0,2)=50 -> (0,0); (1,2)=60 -> (0,1)
+    let patch = extrude_packed_patch(&src_view, 4, true, 1);
+    assert_eq!(patch.len(), 5 * 4 * 4);
+    assert_eq!(px(&patch, 5, 1, 1), 50);
+    assert_eq!(px(&patch, 5, 3, 1), 10);
+    assert_eq!(px(&patch, 5, 1, 2), 60);
+    assert_eq!(px(&patch, 5, 3, 2), 20);
+    // Corners extruded from rotated edges
+    assert_eq!(px(&patch, 5, 0, 0), 50);
+    assert_eq!(px(&patch, 5, 4, 0), 10);
+    assert_eq!(px(&patch, 5, 0, 3), 60);
+    assert_eq!(px(&patch, 5, 4, 3), 20);
+}
+
+#[test]
+fn manifest_lookup_works_without_serde() {
+    let manifest = AtlasManifest {
+        version: AtlasManifest::CURRENT_VERSION,
+        pages: vec![AtlasPageInfo {
+            index: 0,
+            image: "ui_0.png".to_string(),
+            width: 256,
+            height: 256,
+        }],
+        sprites: vec![SpriteEntry {
+            name: "btn".to_string(),
+            page: 0,
+            rect: AtlasRect::new(1, 1, 32, 16),
+            rotated: false,
+            uv: UvRect::new(1.0 / 256.0, 1.0 / 256.0, 33.0 / 256.0, 17.0 / 256.0),
+            source_width: 32,
+            source_height: 16,
+            trim_x: 0,
+            trim_y: 0,
+        }],
+    };
+    assert_eq!(manifest.get("btn").unwrap().rect.width, 32);
+    assert!(manifest.get("none").is_none());
+}
+
+#[cfg(feature = "serde")]
+#[test]
+fn serde_manifest_roundtrip() {
+    let manifest = AtlasManifest {
+        version: AtlasManifest::CURRENT_VERSION,
+        pages: vec![AtlasPageInfo {
+            index: 0,
+            image: "sprites_0.png".to_string(),
+            width: 512,
+            height: 256,
+        }],
+        sprites: vec![SpriteEntry {
+            name: "hero/idle_0".to_string(),
+            page: 0,
+            rect: AtlasRect::new(2, 2, 64, 96),
+            rotated: false,
+            uv: UvRect::new(2.0 / 512.0, 2.0 / 256.0, 66.0 / 512.0, 98.0 / 256.0),
+            source_width: 80,
+            source_height: 100,
+            trim_x: 8,
+            trim_y: 4,
+        }],
+    };
+    let encoded = json::to_string(&manifest).unwrap();
+    let decoded: AtlasManifest = json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, manifest);
+    assert_eq!(decoded.get("hero/idle_0").unwrap().trim_x, 8);
+    assert!(decoded.get("missing").is_none());
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+fn gpu_atlas_upload_extrude_and_grow_readback() {
+    use atlas::{AllocatorKind, GpuAtlas, GpuAtlasDescriptor};
+    use gpu::{
+        Backends, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor,
+        Extent3d, FilterMode, Instance, Origin3d, RequestAdapterOptions, TexelCopyBufferInfo,
+        TexelCopyBufferLayout, TexelCopyTextureInfo, TextureAspect, TextureFormat,
+    };
+
+    let instance = Instance::new(Backends::PRIMARY);
+    let Ok(adapter) = instance.request_adapter(&RequestAdapterOptions::default()) else {
+        if std::env::var("FERO_GPU_REQUIRE_DEVICE").is_ok() {
+            panic!("FERO_GPU_REQUIRE_DEVICE is set but no GPU adapter was found");
+        }
+        return;
+    };
+    let Ok((device, queue)) = adapter.request_device(&DeviceDescriptor::default()) else {
+        if std::env::var("FERO_GPU_REQUIRE_DEVICE").is_ok() {
+            panic!("FERO_GPU_REQUIRE_DEVICE is set but request_device failed");
+        }
+        return;
+    };
+
+    let mut atlas = GpuAtlas::new(
+        &device,
+        &GpuAtlasDescriptor {
+            label: Some("test_rgba_atlas"),
+            initial_size: (64, 64),
+            max_size: (256, 256),
+            format: TextureFormat::Rgba8Unorm,
+            filter: FilterMode::Linear,
+            allocator: AllocatorKind::Guillotine,
+            options: AllocatorOptions {
+                padding: 1,
+                extrude: 1,
+                alignment: 1,
+                allow_rotation: false,
+            },
+        },
+    )
+    .unwrap();
+
+    // Upload a 4x4 bright green sprite
+    let mut sprite = vec![0u8; 4 * 4 * 4];
+    for i in 0..16 {
+        sprite[i * 4] = 20;
+        sprite[i * 4 + 1] = 240;
+        sprite[i * 4 + 2] = 60;
+        sprite[i * 4 + 3] = 255;
+    }
+    let alloc = atlas.upload(&queue, 4, 4, &sprite).unwrap().unwrap();
+    assert_eq!(atlas.generation(), 1);
+    assert_eq!(atlas.len(), 1);
+
+    // Grow non-destructively to 128x128 and verify pixels survived GPU-to-GPU copy!
+    let grew = atlas.grow(&device, &queue, 128, 128).unwrap();
+    assert!(grew);
+    assert_eq!(atlas.size(), (128, 128));
+    assert_eq!(atlas.generation(), 2);
+
+    // Read back entire 128x128 texture (bytes_per_row = 512, 256-byte aligned)
+    let bpr = 128 * 4;
+    let readback = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("atlas_readback"),
+            size: (bpr * 128) as u64,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        })
+        .unwrap();
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor {
+        label: Some("atlas_readback_enc"),
+    });
+    enc.copy_texture_to_buffer(
+        TexelCopyTextureInfo {
+            texture: atlas.texture(),
+            mip_level: 0,
+            origin: Origin3d::ZERO,
+            aspect: TextureAspect::All,
+        },
+        TexelCopyBufferInfo {
+            buffer: &readback,
+            layout: TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(bpr),
+                rows_per_image: Some(128),
+            },
+        },
+        Extent3d::d2(128, 128),
+    );
+    queue.submit(vec![enc.finish()]).unwrap();
+    let bytes = readback
+        .read_blocking(&device, 0, (bpr * 128) as u64)
+        .unwrap();
+
+    // Check core pixel AND extruded neighbor pixel (rect.x - 1, rect.y - 1)
+    let core_off = ((alloc.rect.y as usize) * 128 + (alloc.rect.x as usize)) * 4;
+    assert_eq!(&bytes[core_off..core_off + 4], &[20, 240, 60, 255]);
+    let ext_off = (((alloc.rect.y - 1) as usize) * 128 + ((alloc.rect.x - 1) as usize)) * 4;
+    assert_eq!(&bytes[ext_off..ext_off + 4], &[20, 240, 60, 255]);
+}

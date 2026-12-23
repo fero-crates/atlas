@@ -1,0 +1,521 @@
+//! Format-agnostic GPU 2D texture atlas with incremental upload, border extrusion, and
+//! GPU-to-GPU non-destructive growth.
+
+use gpu::{
+    AddressMode, CommandEncoderDescriptor, Device, Extent3d, FilterMode, GpuError, GpuResult,
+    Origin3d, Queue, Sampler, SamplerDescriptor, TexelCopyBufferLayout, TexelCopyTextureInfo,
+    Texture, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+    TextureView, TextureViewDescriptor,
+};
+
+use crate::{
+    blit::{BlitSource, extrude_packed_patch},
+    guillotine::GuillotineAllocator,
+    shelf::ShelfAllocator,
+    types::{AllocId, Allocation, AllocatorOptions, AtlasRect, UvRect},
+};
+
+/// Underlying 2D rectangle allocator algorithm used by [`GpuAtlas`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum AllocatorKind {
+    /// Fast row-based [`ShelfAllocator`].
+    Shelf,
+    /// Space-efficient 2D [`GuillotineAllocator`] (supports rotation).
+    Guillotine,
+}
+
+impl Default for AllocatorKind {
+    fn default() -> AllocatorKind {
+        AllocatorKind::Shelf
+    }
+}
+
+/// Configuration descriptor for creating a [`GpuAtlas`].
+#[derive(Copy, Clone, Debug)]
+pub struct GpuAtlasDescriptor<'a> {
+    /// Optional debug label attached to the underlying GPU texture and sampler.
+    pub label: Option<&'a str>,
+    /// Initial `(width, height)` in texels (clamped to at least `16 x 16`; default `(512, 512)`).
+    pub initial_size: (u32, u32),
+    /// Maximum `(width, height)` when growing (default `(4096, 4096)`).
+    pub max_size: (u32, u32),
+    /// Pixel format of the backing 2D texture (default `TextureFormat::Rgba8UnormSrgb`).
+    pub format: TextureFormat,
+    /// Magnification and minification filter mode for the atlas sampler (default
+    /// `FilterMode::Linear`).
+    pub filter: FilterMode,
+    /// Allocation strategy (`Shelf` or `Guillotine`, default `Shelf`).
+    pub allocator: AllocatorKind,
+    /// Padding, border extrusion, alignment, and rotation options.
+    pub options: AllocatorOptions,
+}
+
+impl<'a> Default for GpuAtlasDescriptor<'a> {
+    fn default() -> GpuAtlasDescriptor<'a> {
+        GpuAtlasDescriptor {
+            label: Some("atlas_gpu_texture"),
+            initial_size: (512, 512),
+            max_size: (4096, 4096),
+            format: TextureFormat::Rgba8UnormSrgb,
+            filter: FilterMode::Linear,
+            allocator: AllocatorKind::Shelf,
+            options: AllocatorOptions::default(),
+        }
+    }
+}
+
+enum DynamicAllocator {
+    Shelf(ShelfAllocator),
+    Guillotine(GuillotineAllocator),
+}
+
+impl DynamicAllocator {
+    fn width(&self) -> u32 {
+        match self {
+            DynamicAllocator::Shelf(a) => a.width(),
+            DynamicAllocator::Guillotine(a) => a.width(),
+        }
+    }
+
+    fn height(&self) -> u32 {
+        match self {
+            DynamicAllocator::Shelf(a) => a.height(),
+            DynamicAllocator::Guillotine(a) => a.height(),
+        }
+    }
+
+    fn options(&self) -> AllocatorOptions {
+        match self {
+            DynamicAllocator::Shelf(a) => a.options(),
+            DynamicAllocator::Guillotine(a) => a.options(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            DynamicAllocator::Shelf(a) => a.len(),
+            DynamicAllocator::Guillotine(a) => a.len(),
+        }
+    }
+
+    fn used_area(&self) -> u64 {
+        match self {
+            DynamicAllocator::Shelf(a) => a.used_area(),
+            DynamicAllocator::Guillotine(a) => a.used_area(),
+        }
+    }
+
+    fn occupancy(&self) -> f32 {
+        match self {
+            DynamicAllocator::Shelf(a) => a.occupancy(),
+            DynamicAllocator::Guillotine(a) => a.occupancy(),
+        }
+    }
+
+    fn allocate(&mut self, width: u32, height: u32) -> Option<Allocation> {
+        match self {
+            DynamicAllocator::Shelf(a) => a.allocate(width, height),
+            DynamicAllocator::Guillotine(a) => a.allocate(width, height),
+        }
+    }
+
+    fn deallocate(&mut self, id: AllocId) -> bool {
+        match self {
+            DynamicAllocator::Shelf(a) => a.deallocate(id),
+            DynamicAllocator::Guillotine(a) => a.deallocate(id),
+        }
+    }
+
+    fn get(&self, id: AllocId) -> Option<Allocation> {
+        match self {
+            DynamicAllocator::Shelf(a) => a.get(id),
+            DynamicAllocator::Guillotine(a) => a.get(id),
+        }
+    }
+
+    fn grow(&mut self, new_w: u32, new_h: u32) {
+        match self {
+            DynamicAllocator::Shelf(a) => a.grow(new_w, new_h),
+            DynamicAllocator::Guillotine(a) => a.grow(new_w, new_h),
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            DynamicAllocator::Shelf(a) => a.clear(),
+            DynamicAllocator::Guillotine(a) => a.clear(),
+        }
+    }
+
+    fn reset(&mut self, new_w: u32, new_h: u32) {
+        match self {
+            DynamicAllocator::Shelf(a) => a.reset(new_w, new_h),
+            DynamicAllocator::Guillotine(a) => a.reset(new_w, new_h),
+        }
+    }
+}
+
+/// Format-agnostic dynamic GPU 2D texture atlas.
+///
+/// Supports arbitrary uncompressed `gpu::TextureFormat`s (such as `Rgba8UnormSrgb` for sprites and
+/// UI icons, `R8Unorm` for glyph masks, or `Rgba16Float` for HDR decals), incremental sub-region
+/// uploads via `gpu::Queue::write_texture`, automatic edge extrusion, individual
+/// [`Self::deallocate`], and non-destructive GPU-to-GPU [`Self::grow`].
+pub struct GpuAtlas {
+    allocator: DynamicAllocator,
+    label: Option<String>,
+    format: TextureFormat,
+    max_width: u32,
+    max_height: u32,
+    texture: Texture,
+    view: TextureView,
+    sampler: Sampler,
+    generation: u64,
+}
+
+impl GpuAtlas {
+    /// Creates a new GPU texture atlas described by `desc`.
+    pub fn new(device: &Device, desc: &GpuAtlasDescriptor<'_>) -> GpuResult<GpuAtlas> {
+        let init_w = desc.initial_size.0.max(16);
+        let init_h = desc.initial_size.1.max(16);
+        let max_w = desc.max_size.0.max(init_w);
+        let max_h = desc.max_size.1.max(init_h);
+        let mut opts = desc.options;
+        if desc.format.is_compressed() && opts.alignment < 4 {
+            opts.alignment = 4;
+        }
+        let allocator = match desc.allocator {
+            AllocatorKind::Shelf => {
+                DynamicAllocator::Shelf(ShelfAllocator::with_options(init_w, init_h, opts))
+            }
+            AllocatorKind::Guillotine => DynamicAllocator::Guillotine(
+                GuillotineAllocator::with_options(init_w, init_h, opts),
+            ),
+        };
+        let (texture, view) = create_gpu_texture(device, desc.label, init_w, init_h, desc.format)?;
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            label: desc.label,
+            address_mode_u: AddressMode::ClampToEdge,
+            address_mode_v: AddressMode::ClampToEdge,
+            address_mode_w: AddressMode::ClampToEdge,
+            mag_filter: desc.filter,
+            min_filter: desc.filter,
+            mipmap_filter: FilterMode::Nearest,
+            ..SamplerDescriptor::default()
+        })?;
+        Ok(GpuAtlas {
+            allocator,
+            label: desc.label.map(|s| s.to_string()),
+            format: desc.format,
+            max_width: max_w,
+            max_height: max_h,
+            texture,
+            view,
+            sampler,
+            generation: 1,
+        })
+    }
+
+    /// Current texture width in texels.
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.allocator.width()
+    }
+
+    /// Current texture height in texels.
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.allocator.height()
+    }
+
+    /// Current texture dimensions `(width, height)` in texels.
+    #[inline]
+    pub fn size(&self) -> (u32, u32) {
+        (self.width(), self.height())
+    }
+
+    /// Backing GPU `TextureFormat`.
+    #[inline]
+    pub fn format(&self) -> TextureFormat {
+        self.format
+    }
+
+    /// Active [`AllocatorOptions`].
+    #[inline]
+    pub fn options(&self) -> AllocatorOptions {
+        self.allocator.options()
+    }
+
+    /// Number of currently live allocations.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.allocator.len()
+    }
+
+    /// Returns `true` if there are no live allocations.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.allocator.len() == 0
+    }
+
+    /// Total live content area in square texels.
+    #[inline]
+    pub fn used_area(&self) -> u64 {
+        self.allocator.used_area()
+    }
+
+    /// Fraction of the atlas area currently occupied (`0.0..=1.0`).
+    #[inline]
+    pub fn occupancy(&self) -> f32 {
+        self.allocator.occupancy()
+    }
+
+    /// Monotonically increasing counter bumped whenever the underlying GPU texture is recreated.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Reference to the underlying GPU `Texture`.
+    #[inline]
+    pub fn texture(&self) -> &Texture {
+        &self.texture
+    }
+
+    /// Reference to the underlying GPU `TextureView`.
+    #[inline]
+    pub fn texture_view(&self) -> &TextureView {
+        &self.view
+    }
+
+    /// Reference to the atlas clamp `Sampler`.
+    #[inline]
+    pub fn sampler(&self) -> &Sampler {
+        &self.sampler
+    }
+
+    /// Converts a texel [`AtlasRect`] into normalized UV coordinates for the current texture size.
+    #[inline]
+    pub fn uv(&self, rect: AtlasRect) -> UvRect {
+        rect.uv(self.width(), self.height())
+    }
+
+    /// Looks up a live allocation by [`AllocId`].
+    #[inline]
+    pub fn get(&self, id: AllocId) -> Option<Allocation> {
+        self.allocator.get(id)
+    }
+
+    /// Reserves a `width x height` region in the atlas without uploading pixels yet.
+    pub fn allocate(&mut self, width: u32, height: u32) -> Option<Allocation> {
+        self.allocator.allocate(width, height)
+    }
+
+    /// Frees a previously allocated region.
+    pub fn deallocate(&mut self, id: AllocId) -> bool {
+        self.allocator.deallocate(id)
+    }
+
+    /// Allocates space for a tightly packed `width x height` pixel buffer and uploads it to the
+    /// GPU texture (including automatic rotation and border extrusion when configured).
+    ///
+    /// Returns `Ok(None)` when the atlas has insufficient free space; the caller may invoke
+    /// [`Self::grow`] or [`Self::clear`] and retry.
+    pub fn upload(
+        &mut self,
+        queue: &Queue,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> GpuResult<Option<Allocation>> {
+        let Some(alloc) = self.allocator.allocate(width, height) else {
+            return Ok(None);
+        };
+        if let Err(e) = self.upload_region(queue, alloc.rect, width, height, pixels, alloc.rotated)
+        {
+            let _ = self.allocator.deallocate(alloc.id);
+            return Err(e);
+        }
+        Ok(Some(alloc))
+    }
+
+    /// Uploads tightly packed pixel data into an already-allocated `rect` (unrotated).
+    pub fn upload_at(&self, queue: &Queue, rect: AtlasRect, pixels: &[u8]) -> GpuResult<()> {
+        self.upload_region(queue, rect, rect.width, rect.height, pixels, false)
+    }
+
+    /// Non-destructively grows the GPU texture to `new_width x new_height` (clamped to
+    /// `max_size`), copying existing texels on the GPU via `copy_texture_to_texture` so all live
+    /// allocations and their texel [`AtlasRect`]s remain valid.
+    ///
+    /// Returns `Ok(true)` if the texture grew (bumping [`Self::generation`]), or `Ok(false)` if
+    /// the atlas was already at or above the requested (clamped) size.
+    pub fn grow(
+        &mut self,
+        device: &Device,
+        queue: &Queue,
+        new_width: u32,
+        new_height: u32,
+    ) -> GpuResult<bool> {
+        let old_w = self.width();
+        let old_h = self.height();
+        let target_w = new_width.min(self.max_width).max(old_w);
+        let target_h = new_height.min(self.max_height).max(old_h);
+        if target_w == old_w && target_h == old_h {
+            return Ok(false);
+        }
+
+        let (new_tex, new_view) = create_gpu_texture(
+            device,
+            self.label.as_deref(),
+            target_w,
+            target_h,
+            self.format,
+        )?;
+        let mut encoder = device.create_command_encoder(&CommandEncoderDescriptor {
+            label: Some("atlas_grow_copy"),
+        });
+        encoder.copy_texture_to_texture(
+            TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            TexelCopyTextureInfo {
+                texture: &new_tex,
+                mip_level: 0,
+                origin: Origin3d::ZERO,
+                aspect: TextureAspect::All,
+            },
+            Extent3d::d2(old_w, old_h),
+        );
+        let cmd = encoder.finish();
+        queue.submit(vec![cmd])?;
+
+        self.texture = new_tex;
+        self.view = new_view;
+        self.allocator.grow(target_w, target_h);
+        self.generation += 1;
+        Ok(true)
+    }
+
+    /// Clears all allocations without recreating the GPU texture.
+    pub fn clear(&mut self) {
+        self.allocator.clear();
+    }
+
+    /// Recreates the backing GPU texture at `new_width x new_height` (clamped to `max_size`) and
+    /// clears all allocations, bumping [`Self::generation`].
+    pub fn reset(&mut self, device: &Device, new_width: u32, new_height: u32) -> GpuResult<()> {
+        let w = new_width.max(16).min(self.max_width);
+        let h = new_height.max(16).min(self.max_height);
+        let (tex, view) = create_gpu_texture(device, self.label.as_deref(), w, h, self.format)?;
+        self.texture = tex;
+        self.view = view;
+        self.allocator.reset(w, h);
+        self.generation += 1;
+        Ok(())
+    }
+
+    fn upload_region(
+        &self,
+        queue: &Queue,
+        rect: AtlasRect,
+        src_width: u32,
+        src_height: u32,
+        pixels: &[u8],
+        rotated: bool,
+    ) -> GpuResult<()> {
+        if rect.is_empty() {
+            return Ok(());
+        }
+        if self.format.is_compressed() {
+            return Err(GpuError::Validation(
+                "GpuAtlas::upload does not support automatic upload for block-compressed formats; upload directly to texture()".to_string(),
+            ));
+        }
+        let bpp = self.format.bytes_per_pixel();
+        let expected = (src_width as usize) * (src_height as usize) * (bpp as usize);
+        if pixels.len() < expected {
+            return Err(GpuError::Validation(
+                format!(
+                "pixel buffer too small: expected at least {} bytes, got {}",
+                expected,
+                pixels.len()
+            ),
+            ));
+        }
+
+        let extrude = self.allocator.options().extrude;
+        if extrude == 0 && !rotated {
+            queue.write_texture(
+                TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: 0,
+                    origin: Origin3d {
+                        x: rect.x,
+                        y: rect.y,
+                        z: 0,
+                    },
+                    aspect: TextureAspect::All,
+                },
+                &pixels[..expected],
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(rect.width * bpp),
+                    rows_per_image: Some(rect.height),
+                },
+                Extent3d::d2(rect.width, rect.height),
+            )
+        } else {
+            let src_view = BlitSource {
+                pixels: &pixels[..expected],
+                width: src_width,
+                height: src_height,
+            };
+            let patch = extrude_packed_patch(&src_view, bpp, rotated, extrude);
+            let patch_w = rect.width + extrude * 2;
+            let patch_h = rect.height + extrude * 2;
+            queue.write_texture(
+                TexelCopyTextureInfo {
+                    texture: &self.texture,
+                    mip_level: 0,
+                    origin: Origin3d {
+                        x: rect.x - extrude,
+                        y: rect.y - extrude,
+                        z: 0,
+                    },
+                    aspect: TextureAspect::All,
+                },
+                &patch,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(patch_w * bpp),
+                    rows_per_image: Some(patch_h),
+                },
+                Extent3d::d2(patch_w, patch_h),
+            )
+        }
+    }
+}
+
+fn create_gpu_texture(
+    device: &Device,
+    label: Option<&str>,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+) -> GpuResult<(Texture, TextureView)> {
+    let texture = device.create_texture(&TextureDescriptor {
+        label,
+        size: Extent3d::d2(width, height),
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+    })?;
+    let view = texture.create_view(&TextureViewDescriptor::default())?;
+    Ok((texture, view))
+}

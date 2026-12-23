@@ -1,0 +1,617 @@
+//! Offline multi-page batch rectangle packing and serializable sprite-sheet manifest types.
+
+use crate::{
+    guillotine::{GuillotineAllocator, GuillotineHeuristic, SplitRule},
+    types::{AllocatorOptions, AtlasRect, UvRect},
+};
+
+/// Input rectangle item for [`pack_rects`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackItem<K> {
+    /// Caller-defined identifier (for example a sprite name, index, or asset ID).
+    pub key: K,
+    /// Content width in texels.
+    pub width: u32,
+    /// Content height in texels.
+    pub height: u32,
+}
+
+impl<K> PackItem<K> {
+    /// Creates a new packing input item.
+    #[inline]
+    pub fn new(key: K, width: u32, height: u32) -> PackItem<K> {
+        PackItem { key, width, height }
+    }
+}
+
+/// Configuration for [`pack_rects`] multi-page offline sprite-sheet packing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PackOptions {
+    /// Minimum width of each output atlas page in texels (default `64`).
+    pub min_width: u32,
+    /// Minimum height of each output atlas page in texels (default `64`).
+    pub min_height: u32,
+    /// Maximum width of each output atlas page in texels (default `4096`).
+    pub max_width: u32,
+    /// Maximum height of each output atlas page in texels (default `4096`).
+    pub max_height: u32,
+    /// Round page dimensions up to powers of two (default `true`).
+    pub power_of_two: bool,
+    /// Force each output page to be square (`width == height`, default `false`).
+    pub square: bool,
+    /// Empty gutter in texels between adjacent slots and along the outer border (default `1`).
+    pub padding: u32,
+    /// Extra border texels reserved around each item for edge pixel extrusion (default `0`).
+    pub extrude: u32,
+    /// Coordinate and slot size alignment in texels (default `1`; e.g. `4` for BCn/ASTC).
+    pub alignment: u32,
+    /// Allow 90-degree clockwise rotation of non-square items (default `false`).
+    pub allow_rotation: bool,
+    /// Optional cap on the number of output pages (`None` = unlimited).
+    pub max_pages: Option<usize>,
+}
+
+impl Default for PackOptions {
+    fn default() -> PackOptions {
+        PackOptions {
+            min_width: 64,
+            min_height: 64,
+            max_width: 4096,
+            max_height: 4096,
+            power_of_two: true,
+            square: false,
+            padding: 1,
+            extrude: 0,
+            alignment: 1,
+            allow_rotation: false,
+            max_pages: None,
+        }
+    }
+}
+
+impl PackOptions {
+    /// Extracts the underlying [`AllocatorOptions`].
+    #[inline]
+    pub const fn allocator_options(self) -> AllocatorOptions {
+        AllocatorOptions {
+            padding: self.padding,
+            extrude: self.extrude,
+            alignment: self.alignment,
+            allow_rotation: self.allow_rotation,
+        }
+    }
+}
+
+/// Summary of a single output page produced by [`pack_rects`].
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct PackedPage {
+    /// Final page width in texels.
+    pub width: u32,
+    /// Final page height in texels.
+    pub height: u32,
+    /// Total packed content area (excluding padding and extrusion) in square texels.
+    pub used_area: u64,
+    /// Fraction of page area occupied by packed items (`0.0..=1.0`).
+    pub occupancy: f32,
+}
+
+/// Single placed item inside a [`PackResult`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedItem<K> {
+    /// Caller-supplied key from [`PackItem::key`].
+    pub key: K,
+    /// Zero-based index into [`PackResult::pages`].
+    pub page: usize,
+    /// Allocated content rectangle in texels (width and height are swapped when `rotated ==
+    /// true`).
+    pub rect: AtlasRect,
+    /// `true` if the item was rotated 90 degrees clockwise.
+    pub rotated: bool,
+    /// Normalized `[0.0, 1.0]` UV coordinates on its assigned page.
+    pub uv: UvRect,
+}
+
+/// Multi-page packing output returned by [`pack_rects`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackResult<K> {
+    /// Packed atlas pages in creation order.
+    pub pages: Vec<PackedPage>,
+    /// Successfully placed items across all pages.
+    pub items: Vec<PackedItem<K>>,
+    /// Items that could not fit within `max_width x max_height` or exceeded `max_pages`.
+    pub rejected: Vec<PackItem<K>>,
+}
+
+/// Metadata for a single atlas page image inside an [`AtlasManifest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtlasPageInfo {
+    /// Zero-based page index.
+    pub index: usize,
+    /// Relative filename or asset path of the page image (e.g. `"atlas_0.png"`).
+    pub image: String,
+    /// Page width in texels.
+    pub width: u32,
+    /// Page height in texels.
+    pub height: u32,
+}
+
+/// Metadata for a single packed sprite inside an [`AtlasManifest`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpriteEntry {
+    /// Sprite identifier (typically filename stem or relative asset key).
+    pub name: String,
+    /// Zero-based page index referencing [`AtlasManifest::pages`].
+    pub page: usize,
+    /// Content rectangle in texels on its page.
+    pub rect: AtlasRect,
+    /// `true` if the sprite pixels were stored rotated 90 degrees clockwise.
+    pub rotated: bool,
+    /// Normalized UV coordinates on its page.
+    pub uv: UvRect,
+    /// Original untrimmed sprite width in texels (equals `rect.width` if untrimmed and unrotated).
+    pub source_width: u32,
+    /// Original untrimmed sprite height in texels (equals `rect.height` if untrimmed and
+    /// unrotated).
+    pub source_height: u32,
+    /// Horizontal trim offset from the original top-left corner in texels (`0` if untrimmed).
+    pub trim_x: u32,
+    /// Vertical trim offset from the original top-left corner in texels (`0` if untrimmed).
+    pub trim_y: u32,
+}
+
+/// Portable, serializable sprite-sheet manifest describing one or more atlas pages and all
+/// sprites packed into them.
+///
+/// With the `serde` feature enabled, an `AtlasManifest` can be serialized to JSON/TOML by offline
+/// packing tools (such as `atlas-pack`) and deserialized directly at game load time.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AtlasManifest {
+    /// Schema format version (currently `1`).
+    pub version: u32,
+    /// Output atlas page descriptors.
+    pub pages: Vec<AtlasPageInfo>,
+    /// Packed sprite entries across all pages.
+    pub sprites: Vec<SpriteEntry>,
+}
+
+impl AtlasManifest {
+    /// Current manifest format version (`1`).
+    pub const CURRENT_VERSION: u32 = 1;
+
+    /// Creates an empty manifest with [`AtlasManifest::CURRENT_VERSION`].
+    pub fn new() -> AtlasManifest {
+        AtlasManifest {
+            version: AtlasManifest::CURRENT_VERSION,
+            pages: Vec::new(),
+            sprites: Vec::new(),
+        }
+    }
+
+    /// Looks up a sprite entry by exact name.
+    pub fn get(&self, name: &str) -> Option<&SpriteEntry> {
+        for sprite in self.sprites.iter() {
+            if sprite.name.as_str() == name {
+                return Some(sprite);
+            }
+        }
+        None
+    }
+}
+
+impl Default for AtlasManifest {
+    fn default() -> AtlasManifest {
+        AtlasManifest::new()
+    }
+}
+
+/// Packs a batch of rectangles into one or more compact atlas pages.
+///
+/// Items are sorted by longest side descending (breaking ties by area descending) and packed
+/// using [`GuillotineAllocator`]. Each page automatically selects the smallest valid dimensions
+/// (power-of-two when `options.power_of_two` is `true`, or tight aligned bounds otherwise) up to
+/// `options.max_width x options.max_height`.
+pub fn pack_rects<K: Clone>(items: &[PackItem<K>], options: &PackOptions) -> PackResult<K> {
+    let alloc_opts = options.allocator_options();
+    let max_w = options.max_width.max(1);
+    let max_h = options.max_height.max(1);
+    let min_w = options.min_width.max(1).min(max_w);
+    let min_h = options.min_height.max(1).min(max_h);
+
+    let mut remaining: Vec<usize> = Vec::new();
+    let mut rejected: Vec<PackItem<K>> = Vec::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        if item.width == 0 || item.height == 0 {
+            rejected.push(item.clone());
+            continue;
+        }
+        let fits_max = can_ever_fit(item.width, item.height, max_w, max_h, alloc_opts);
+        if !fits_max {
+            rejected.push(item.clone());
+        } else {
+            remaining.push(idx);
+        }
+    }
+
+    // Sort by max(w, h) descending, then area descending, then original index for determinism.
+    remaining.sort_by(|&a, &b| {
+        let ia = &items[a];
+        let ib = &items[b];
+        let max_a = ia.width.max(ia.height);
+        let max_b = ib.width.max(ib.height);
+        if max_b != max_a {
+            return max_b.cmp(&max_a);
+        }
+        let area_a = (ia.width as u64) * (ia.height as u64);
+        let area_b = (ib.width as u64) * (ib.height as u64);
+        if area_b != area_a {
+            return area_b.cmp(&area_a);
+        }
+        a.cmp(&b)
+    });
+
+    let mut pages: Vec<PackedPage> = Vec::new();
+    let mut packed_items: Vec<PackedItem<K>> = Vec::with_capacity(remaining.len());
+
+    while !remaining.is_empty() {
+        if let Some(limit) = options.max_pages {
+            if pages.len() >= limit {
+                for &idx in remaining.iter() {
+                    rejected.push(items[idx].clone());
+                }
+                break;
+            }
+        }
+
+        // Compute minimum total slot area for the remaining items so we can skip tiny candidates.
+        let mut min_area: u64 = 0;
+        let mut req_min_w = min_w;
+        let mut req_min_h = min_h;
+        for &idx in remaining.iter() {
+            let it = &items[idx];
+            if let Some((sw, sh)) = alloc_opts.slot_size(it.width, it.height) {
+                min_area += (sw as u64) * (sh as u64);
+            }
+        }
+
+        let origin = alloc_opts.origin_offset();
+        // Ensure first item can at least fit in the candidate page.
+        let first = &items[remaining[0]];
+        if let Some((sw, sh)) = alloc_opts.slot_size(first.width, first.height) {
+            if alloc_opts.allow_rotation {
+                let smin = sw.min(sh);
+                req_min_w = req_min_w.max((origin + smin).min(max_w));
+                req_min_h = req_min_h.max((origin + smin).min(max_h));
+            } else {
+                req_min_w = req_min_w.max((origin + sw).min(max_w));
+                req_min_h = req_min_h.max((origin + sh).min(max_h));
+            }
+        }
+
+        // First try to pack ALL remaining items into the smallest possible candidate page.
+        let candidates = build_candidate_sizes(
+            req_min_w,
+            req_min_h,
+            max_w,
+            max_h,
+            min_area,
+            options.power_of_two,
+            options.square,
+        );
+
+        let mut best_all: Option<(u32, u32, Vec<(usize, AtlasRect, bool)>)> = None;
+        for &(cw, ch) in candidates.iter() {
+            if let Some(placed) = try_pack_all(items, &remaining, cw, ch, alloc_opts) {
+                best_all = Some((cw, ch, placed));
+                break;
+            }
+        }
+
+        let page_index = pages.len();
+
+        if let Some((pw, ph, placed)) = best_all {
+            let (final_w, final_h) = if options.power_of_two {
+                (pw, ph)
+            } else {
+                tighten_page_size(&placed, min_w, min_h, options.square, alloc_opts)
+            };
+            let mut used_area: u64 = 0;
+            for &(idx, rect, rotated) in placed.iter() {
+                used_area += rect.area();
+                packed_items.push(PackedItem {
+                    key: items[idx].key.clone(),
+                    page: page_index,
+                    rect,
+                    rotated,
+                    uv: rect.uv(final_w, final_h),
+                });
+            }
+            let total = (final_w as f64) * (final_h as f64);
+            let occ = if total > 0.0 {
+                ((used_area as f64) / total) as f32
+            } else {
+                0.0
+            };
+            pages.push(PackedPage {
+                width: final_w,
+                height: final_h,
+                used_area,
+                occupancy: occ,
+            });
+            remaining.clear();
+        } else {
+            // Remaining items span multiple pages: pack greedily into a max-sized page.
+            let (placed, leftover) = pack_partial(items, &remaining, max_w, max_h, alloc_opts);
+            if placed.is_empty() {
+                // Defensive guard against infinite loops.
+                for &idx in remaining.iter() {
+                    rejected.push(items[idx].clone());
+                }
+                break;
+            }
+            let (final_w, final_h) = if options.power_of_two {
+                let (tw, th) = tighten_page_size(&placed, min_w, min_h, options.square, alloc_opts);
+                let pw = next_pot(tw).min(max_w);
+                let ph = next_pot(th).min(max_h);
+                if options.square {
+                    let s = pw.max(ph).min(max_w).min(max_h);
+                    (s, s)
+                } else {
+                    (pw, ph)
+                }
+            } else {
+                tighten_page_size(&placed, min_w, min_h, options.square, alloc_opts)
+            };
+            let mut used_area: u64 = 0;
+            for &(idx, rect, rotated) in placed.iter() {
+                used_area += rect.area();
+                packed_items.push(PackedItem {
+                    key: items[idx].key.clone(),
+                    page: page_index,
+                    rect,
+                    rotated,
+                    uv: rect.uv(final_w, final_h),
+                });
+            }
+            let total = (final_w as f64) * (final_h as f64);
+            let occ = if total > 0.0 {
+                ((used_area as f64) / total) as f32
+            } else {
+                0.0
+            };
+            pages.push(PackedPage {
+                width: final_w,
+                height: final_h,
+                used_area,
+                occupancy: occ,
+            });
+            remaining = leftover;
+        }
+    }
+
+    PackResult {
+        pages,
+        items: packed_items,
+        rejected,
+    }
+}
+
+fn can_ever_fit(w: u32, h: u32, max_w: u32, max_h: u32, opts: AllocatorOptions) -> bool {
+    let Some((sw, sh)) = opts.slot_size(w, h) else {
+        return false;
+    };
+    let origin = opts.origin_offset();
+    let upright = origin.saturating_add(sw) <= max_w && origin.saturating_add(sh) <= max_h;
+    if upright {
+        return true;
+    }
+    if opts.allow_rotation {
+        return origin.saturating_add(sh) <= max_w && origin.saturating_add(sw) <= max_h;
+    }
+    false
+}
+
+fn next_pot(v: u32) -> u32 {
+    if v <= 1 {
+        return 1;
+    }
+    let mut p: u32 = 1;
+    while p < v && p < (1u32 << 31) {
+        p <<= 1;
+    }
+    if p < v { v } else { p }
+}
+
+fn build_candidate_sizes(
+    min_w: u32,
+    min_h: u32,
+    max_w: u32,
+    max_h: u32,
+    min_area: u64,
+    power_of_two: bool,
+    square: bool,
+) -> Vec<(u32, u32)> {
+    let mut sizes: Vec<(u32, u32)> = Vec::new();
+    if power_of_two {
+        let mut ws = Vec::new();
+        let mut w = next_pot(min_w).min(max_w);
+        loop {
+            ws.push(w);
+            if w >= max_w {
+                break;
+            }
+            let nw = w.saturating_mul(2).min(max_w);
+            if nw == w {
+                break;
+            }
+            w = nw;
+        }
+        let mut hs = Vec::new();
+        let mut h = next_pot(min_h).min(max_h);
+        loop {
+            hs.push(h);
+            if h >= max_h {
+                break;
+            }
+            let nh = h.saturating_mul(2).min(max_h);
+            if nh == h {
+                break;
+            }
+            h = nh;
+        }
+        for &cw in ws.iter() {
+            for &ch in hs.iter() {
+                if square && cw != ch {
+                    continue;
+                }
+                if (cw as u64) * (ch as u64) >= min_area {
+                    sizes.push((cw, ch));
+                }
+            }
+        }
+    } else {
+        // Non-POT mode: generate geometric steps plus tight square/rect targets up to max.
+        let side = ((min_area as f64).sqrt().ceil() as u32).max(1);
+        let mut cur_w = side.max(min_w).min(max_w);
+        let mut cur_h = side.max(min_h).min(max_h);
+        if square {
+            let mut s = cur_w.max(cur_h).min(max_w).min(max_h);
+            loop {
+                sizes.push((s, s));
+                let cap = max_w.min(max_h);
+                if s >= cap {
+                    break;
+                }
+                let next_s = (s + (s / 4).max(16)).min(cap);
+                if next_s == s {
+                    break;
+                }
+                s = next_s;
+            }
+        } else {
+            // Try a compact progression of widths and heights, always ending with (max_w, max_h).
+            for step in 0..8u32 {
+                let scale = 100 + step * 15;
+                let cw = (((cur_w as u64) * (scale as u64)) / 100).min(max_w as u64) as u32;
+                let ch = (((cur_h as u64) * (scale as u64)) / 100).min(max_h as u64) as u32;
+                if (cw as u64) * (ch as u64) >= min_area {
+                    sizes.push((cw.max(min_w), ch.max(min_h)));
+                }
+            }
+            cur_w = max_w;
+            cur_h = max_h;
+            sizes.push((cur_w, cur_h));
+        }
+    }
+
+    // Sort candidates by area ascending, preferring closer-to-square aspect ratio on ties.
+    sizes.sort_by(|&(aw, ah), &(bw, bh)| {
+        let aa = (aw as u64) * (ah as u64);
+        let ab = (bw as u64) * (bh as u64);
+        if aa != ab {
+            return aa.cmp(&ab);
+        }
+        let diff_a = aw.abs_diff(ah);
+        let diff_b = bw.abs_diff(bh);
+        diff_a.cmp(&diff_b)
+    });
+    sizes.dedup();
+    sizes
+}
+
+fn try_pack_all<K>(
+    items: &[PackItem<K>],
+    indices: &[usize],
+    width: u32,
+    height: u32,
+    opts: AllocatorOptions,
+) -> Option<Vec<(usize, AtlasRect, bool)>> {
+    let heuristics = [
+        GuillotineHeuristic::BestShortSideFit,
+        GuillotineHeuristic::BestAreaFit,
+    ];
+    for &h in heuristics.iter() {
+        let mut alloc = GuillotineAllocator::with_config(
+            width,
+            height,
+            opts,
+            h,
+            SplitRule::ShorterLeftoverAxis,
+        );
+        let mut placed = Vec::with_capacity(indices.len());
+        let mut ok = true;
+        for &idx in indices.iter() {
+            let it = &items[idx];
+            match alloc.allocate(it.width, it.height) {
+                Some(a) => placed.push((idx, a.rect, a.rotated)),
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return Some(placed);
+        }
+    }
+    None
+}
+
+fn pack_partial<K>(
+    items: &[PackItem<K>],
+    indices: &[usize],
+    width: u32,
+    height: u32,
+    opts: AllocatorOptions,
+) -> (Vec<(usize, AtlasRect, bool)>, Vec<usize>) {
+    let mut alloc = GuillotineAllocator::with_config(
+        width,
+        height,
+        opts,
+        GuillotineHeuristic::BestShortSideFit,
+        SplitRule::ShorterLeftoverAxis,
+    );
+    let mut placed = Vec::new();
+    let mut leftover = Vec::new();
+    for &idx in indices.iter() {
+        let it = &items[idx];
+        match alloc.allocate(it.width, it.height) {
+            Some(a) => placed.push((idx, a.rect, a.rotated)),
+            None => leftover.push(idx),
+        }
+    }
+    (placed, leftover)
+}
+
+fn tighten_page_size(
+    placed: &[(usize, AtlasRect, bool)],
+    min_w: u32,
+    min_h: u32,
+    square: bool,
+    opts: AllocatorOptions,
+) -> (u32, u32) {
+    let border = opts.extrude + opts.padding;
+    let align = opts.effective_alignment();
+    let mut req_w = min_w;
+    let mut req_h = min_h;
+    for &(_, rect, _) in placed.iter() {
+        req_w = req_w.max(rect.max_x() + border);
+        req_h = req_h.max(rect.max_y() + border);
+    }
+    if align > 1 {
+        let rw = req_w % align;
+        if rw != 0 {
+            req_w += align - rw;
+        }
+        let rh = req_h % align;
+        if rh != 0 {
+            req_h += align - rh;
+        }
+    }
+    if square {
+        let s = req_w.max(req_h);
+        (s, s)
+    } else {
+        (req_w, req_h)
+    }
+}

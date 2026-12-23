@@ -1,0 +1,328 @@
+//! Core 2D atlas rectangle, UV, allocation handle, and layout option types.
+
+/// Axis-aligned integer rectangle inside a 2D texture atlas (in texels).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct AtlasRect {
+    /// Left X coordinate in texels.
+    pub x: u32,
+    /// Top Y coordinate in texels.
+    pub y: u32,
+    /// Content width in texels (excluding padding and border extrusion).
+    pub width: u32,
+    /// Content height in texels (excluding padding and border extrusion).
+    pub height: u32,
+}
+
+impl AtlasRect {
+    /// Creates a new rectangle at `(x, y)` with dimensions `width x height`.
+    #[inline]
+    pub const fn new(x: u32, y: u32, width: u32, height: u32) -> AtlasRect {
+        AtlasRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    /// Exclusive right X edge (`x + width`).
+    #[inline]
+    pub const fn max_x(self) -> u32 {
+        self.x + self.width
+    }
+
+    /// Exclusive bottom Y edge (`y + height`).
+    #[inline]
+    pub const fn max_y(self) -> u32 {
+        self.y + self.height
+    }
+
+    /// Area of the rectangle in square texels.
+    #[inline]
+    pub const fn area(self) -> u64 {
+        (self.width as u64) * (self.height as u64)
+    }
+
+    /// Returns `true` if either `width` or `height` is zero.
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    /// Returns `true` if this rectangle overlaps `other` with non-zero intersection area.
+    #[inline]
+    pub const fn intersects(self, other: AtlasRect) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.x < other.max_x()
+            && other.x < self.max_x()
+            && self.y < other.max_y()
+            && other.y < self.max_y()
+    }
+
+    /// Returns `true` if `other` lies completely inside (or flush with) `self`.
+    #[inline]
+    pub const fn contains_rect(self, other: AtlasRect) -> bool {
+        other.x >= self.x
+            && other.y >= self.y
+            && other.max_x() <= self.max_x()
+            && other.max_y() <= self.max_y()
+    }
+
+    /// Converts this texel rectangle into normalized `[0.0, 1.0]` UV coordinates for an atlas of
+    /// size `atlas_width x atlas_height`.
+    #[inline]
+    pub fn uv(self, atlas_width: u32, atlas_height: u32) -> UvRect {
+        self.uv_inset(atlas_width, atlas_height, 0.0)
+    }
+
+    /// Converts this texel rectangle into normalized UV coordinates inset inward by `inset_texels`
+    /// on all four sides (commonly `0.5` for exact pixel-center sampling without edge bleed).
+    #[inline]
+    pub fn uv_inset(self, atlas_width: u32, atlas_height: u32, inset_texels: f32) -> UvRect {
+        if atlas_width == 0 || atlas_height == 0 {
+            return UvRect::default();
+        }
+        let inv_w = 1.0 / (atlas_width as f32);
+        let inv_h = 1.0 / (atlas_height as f32);
+        let max_ix = (self.width as f32) * 0.5;
+        let max_iy = (self.height as f32) * 0.5;
+        let ix = if inset_texels > max_ix {
+            max_ix
+        } else if inset_texels < 0.0 {
+            0.0
+        } else {
+            inset_texels
+        };
+        let iy = if inset_texels > max_iy {
+            max_iy
+        } else if inset_texels < 0.0 {
+            0.0
+        } else {
+            inset_texels
+        };
+        UvRect {
+            u_min: ((self.x as f32) + ix) * inv_w,
+            v_min: ((self.y as f32) + iy) * inv_h,
+            u_max: (((self.x + self.width) as f32) - ix) * inv_w,
+            v_max: (((self.y + self.height) as f32) - iy) * inv_h,
+        }
+    }
+}
+
+/// Normalized `[0.0, 1.0]` UV coordinates of a sub-region in a 2D texture atlas.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct UvRect {
+    /// Left U coordinate.
+    pub u_min: f32,
+    /// Top V coordinate.
+    pub v_min: f32,
+    /// Right U coordinate.
+    pub u_max: f32,
+    /// Bottom V coordinate.
+    pub v_max: f32,
+}
+
+impl UvRect {
+    /// Creates a new normalized UV rectangle.
+    #[inline]
+    pub const fn new(u_min: f32, v_min: f32, u_max: f32, v_max: f32) -> UvRect {
+        UvRect {
+            u_min,
+            v_min,
+            u_max,
+            v_max,
+        }
+    }
+
+    /// Top-left UV corner `[u_min, v_min]`.
+    #[inline]
+    pub const fn min(self) -> [f32; 2] {
+        [self.u_min, self.v_min]
+    }
+
+    /// Bottom-right UV corner `[u_max, v_max]`.
+    #[inline]
+    pub const fn max(self) -> [f32; 2] {
+        [self.u_max, self.v_max]
+    }
+
+    /// Packs the UV rectangle into `[u_min, v_min, u_max, v_max]` for GPU vertex/instance buffers.
+    #[inline]
+    pub const fn to_array(self) -> [f32; 4] {
+        [self.u_min, self.v_min, self.u_max, self.v_max]
+    }
+}
+
+/// Generational handle uniquely identifying a live allocation inside a dynamic allocator.
+///
+/// Reusing a freed slot increments its internal generation counter, preventing stale handles
+/// from accidentally freeing a newer allocation.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AllocId(u64);
+
+impl AllocId {
+    /// Constructs a handle from slot index and generation counter.
+    #[inline]
+    pub(crate) const fn from_parts(index: u32, generation: u32) -> AllocId {
+        AllocId(((generation as u64) << 32) | (index as u64))
+    }
+
+    /// Extracts the slot index from this handle.
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        (self.0 & 0xffff_ffff) as usize
+    }
+
+    /// Extracts the generation counter from this handle.
+    #[inline]
+    pub(crate) const fn generation(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    /// Returns the opaque 64-bit representation of this handle.
+    #[inline]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// Reconstructs an [`AllocId`] from its raw 64-bit representation.
+    #[inline]
+    pub const fn from_raw(raw: u64) -> AllocId {
+        AllocId(raw)
+    }
+}
+
+/// Result of a dynamic allocation inside a [`crate::ShelfAllocator`] or
+/// [`crate::GuillotineAllocator`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Allocation {
+    /// Handle used to query or [`crate::ShelfAllocator::deallocate`] this entry later.
+    pub id: AllocId,
+    /// Allocated content rectangle in texels.
+    ///
+    /// When `rotated` is `true`, `rect.width` equals the requested height and `rect.height`
+    /// equals the requested width.
+    pub rect: AtlasRect,
+    /// `true` if the allocator rotated the requested rectangle 90 degrees clockwise to fit.
+    pub rotated: bool,
+}
+
+impl Allocation {
+    /// Converts `self.rect` to normalized UV coordinates for an atlas of `atlas_width x
+    /// atlas_height`.
+    #[inline]
+    pub fn uv(self, atlas_width: u32, atlas_height: u32) -> UvRect {
+        self.rect.uv(atlas_width, atlas_height)
+    }
+}
+
+/// Layout options controlling spacing, border extrusion, alignment, and rotation for atlas
+/// allocators.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct AllocatorOptions {
+    /// Empty gutter in texels between adjacent slots and along the outer border (default `1`).
+    pub padding: u32,
+    /// Extra border texels reserved on all four sides of each allocation for edge pixel
+    /// extrusion (default `0`).
+    ///
+    /// When `extrude > 0`, the returned [`AtlasRect`] points to the inner content area while
+    /// `[rect.x - extrude .. rect.max_x() + extrude]` and
+    /// `[rect.y - extrude .. rect.max_y() + extrude]` remain reserved for duplicated border
+    /// pixels.
+    pub extrude: u32,
+    /// Alignment granularity in texels for allocated coordinates and slot sizes (default `1`).
+    ///
+    /// Set to `4` for 4x4 block-compressed GPU formats (`BCn`, `ETC2`, `ASTC 4x4`). Values of `0`
+    /// are treated as `1`.
+    pub alignment: u32,
+    /// Whether the allocator may rotate rectangles 90 degrees clockwise for tighter packing
+    /// (default `false`; supported by [`crate::GuillotineAllocator`]).
+    pub allow_rotation: bool,
+}
+
+impl Default for AllocatorOptions {
+    fn default() -> AllocatorOptions {
+        AllocatorOptions {
+            padding: 1,
+            extrude: 0,
+            alignment: 1,
+            allow_rotation: false,
+        }
+    }
+}
+
+impl AllocatorOptions {
+    /// Tight zero-padding layout (`padding = 0`, `extrude = 0`, `alignment = 1`).
+    pub const fn tight() -> AllocatorOptions {
+        AllocatorOptions {
+            padding: 0,
+            extrude: 0,
+            alignment: 1,
+            allow_rotation: false,
+        }
+    }
+
+    /// Returns the effective alignment (`>= 1`).
+    #[inline]
+    pub(crate) const fn effective_alignment(self) -> u32 {
+        if self.alignment == 0 {
+            1
+        } else {
+            self.alignment
+        }
+    }
+
+    /// Effective outer border offset aligned up to `alignment`.
+    #[inline]
+    pub(crate) const fn origin_offset(self) -> u32 {
+        align_up(self.padding, self.effective_alignment())
+    }
+
+    /// Computes the aligned slot footprint `(slot_w, slot_h)` needed for content of size `(w, h)`.
+    /// Returns `None` on arithmetic overflow.
+    #[inline]
+    pub(crate) fn slot_size(self, width: u32, height: u32) -> Option<(u32, u32)> {
+        let align = self.effective_alignment();
+        let border = self.extrude.checked_mul(2)?;
+        let raw_w = width.checked_add(border)?.checked_add(self.padding)?;
+        let raw_h = height.checked_add(border)?.checked_add(self.padding)?;
+        Some((
+            align_up_checked(raw_w, align)?,
+            align_up_checked(raw_h, align)?,
+        ))
+    }
+
+    /// Computes the aligned inner content offset inside a slot (equal to `extrude`, rounded up to
+    /// `alignment` when `extrude > 0` so content stays aligned if required).
+    #[inline]
+    pub(crate) const fn content_inset(self) -> u32 {
+        self.extrude
+    }
+}
+
+#[inline]
+pub(crate) const fn align_up(value: u32, alignment: u32) -> u32 {
+    if alignment <= 1 {
+        return value;
+    }
+    let rem = value % alignment;
+    if rem == 0 {
+        value
+    } else {
+        value + (alignment - rem)
+    }
+}
+
+#[inline]
+pub(crate) fn align_up_checked(value: u32, alignment: u32) -> Option<u32> {
+    if alignment <= 1 {
+        return Some(value);
+    }
+    let rem = value % alignment;
+    if rem == 0 {
+        Some(value)
+    } else {
+        value.checked_add(alignment - rem)
+    }
+}

@@ -1,0 +1,410 @@
+//! Dynamic shelf-based 2D rectangle allocator with free-span coalescing and in-place growth.
+
+use crate::types::{AllocId, Allocation, AllocatorOptions, AtlasRect};
+
+#[derive(Copy, Clone, Debug)]
+struct FreeSpan {
+    x: u32,
+    width: u32,
+}
+
+#[derive(Clone, Debug)]
+struct Shelf {
+    y: u32,
+    height: u32,
+    free_spans: Vec<FreeSpan>,
+    live_count: usize,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct SlotEntry {
+    generation: u32,
+    occupied: bool,
+    shelf_idx: usize,
+    slot_x: u32,
+    slot_w: u32,
+    rect: AtlasRect,
+}
+
+/// Fast row-based ("shelf") 2D rectangle allocator with individual [`Self::deallocate`] support,
+/// adjacent free-span coalescing, and non-destructive [`Self::grow`].
+///
+/// Well suited for dynamic font glyph caches, UI icons, and textures whose heights cluster into a
+/// handful of buckets. For highly varied sprite aspect ratios or 90-degree rotation, see
+/// [`crate::GuillotineAllocator`].
+#[derive(Clone, Debug)]
+pub struct ShelfAllocator {
+    width: u32,
+    height: u32,
+    options: AllocatorOptions,
+    shelves: Vec<Shelf>,
+    next_y: u32,
+    slots: Vec<SlotEntry>,
+    free_slots: Vec<u32>,
+    live_count: usize,
+    used_area: u64,
+}
+
+impl ShelfAllocator {
+    /// Creates a new `width x height` shelf allocator with default [`AllocatorOptions`]
+    /// (`padding = 1`, `extrude = 0`, `alignment = 1`).
+    pub fn new(width: u32, height: u32) -> ShelfAllocator {
+        ShelfAllocator::with_options(width, height, AllocatorOptions::default())
+    }
+
+    /// Creates a new square `size x size` shelf allocator with default [`AllocatorOptions`].
+    pub fn square(size: u32) -> ShelfAllocator {
+        ShelfAllocator::new(size, size)
+    }
+
+    /// Creates a new `width x height` shelf allocator with custom [`AllocatorOptions`].
+    pub fn with_options(width: u32, height: u32, options: AllocatorOptions) -> ShelfAllocator {
+        let origin = options.origin_offset();
+        ShelfAllocator {
+            width,
+            height,
+            options,
+            shelves: Vec::new(),
+            next_y: origin,
+            slots: Vec::new(),
+            free_slots: Vec::new(),
+            live_count: 0,
+            used_area: 0,
+        }
+    }
+
+    /// Atlas width in texels.
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Atlas height in texels.
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Atlas dimensions `(width, height)` in texels.
+    #[inline]
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Active layout options for this allocator.
+    #[inline]
+    pub fn options(&self) -> AllocatorOptions {
+        self.options
+    }
+
+    /// Number of currently live allocations.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.live_count
+    }
+
+    /// Returns `true` if there are no live allocations.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.live_count == 0
+    }
+
+    /// Total live content area (excluding padding and extrusion) in square texels.
+    #[inline]
+    pub fn used_area(&self) -> u64 {
+        self.used_area
+    }
+
+    /// Fraction of the atlas area currently occupied by live allocations (`0.0..=1.0`).
+    #[inline]
+    pub fn occupancy(&self) -> f32 {
+        let total = (self.width as f64) * (self.height as f64);
+        if total <= 0.0 {
+            0.0
+        } else {
+            ((self.used_area as f64) / total) as f32
+        }
+    }
+
+    /// Looks up a currently live allocation by its [`AllocId`].
+    pub fn get(&self, id: AllocId) -> Option<Allocation> {
+        let idx = id.index();
+        if idx >= self.slots.len() {
+            return None;
+        }
+        let slot = self.slots[idx];
+        if slot.occupied && slot.generation == id.generation() {
+            Some(Allocation {
+                id,
+                rect: slot.rect,
+                rotated: false,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Allocates a `width x height` rectangle inside the atlas, returning `None` if no space
+    /// remains.
+    ///
+    /// Zero-area requests (`width == 0 || height == 0`) return `None`.
+    pub fn allocate(&mut self, width: u32, height: u32) -> Option<Allocation> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let (slot_w, slot_h) = self.options.slot_size(width, height)?;
+        let origin = self.options.origin_offset();
+        let avail_w = self.width.checked_sub(origin)?;
+        if slot_w > avail_w || origin.checked_add(slot_h)? > self.height {
+            return None;
+        }
+
+        // Best-height-fit across existing shelves; within a shelf pick the tightest fitting span.
+        let mut best_shelf: Option<(usize, usize)> = None;
+        let mut best_height_waste = u32::MAX;
+        let mut best_span_waste = u32::MAX;
+
+        for (si, shelf) in self.shelves.iter().enumerate() {
+            if shelf.height < slot_h {
+                continue;
+            }
+            let h_waste = shelf.height - slot_h;
+            if h_waste > best_height_waste {
+                continue;
+            }
+            for (fi, span) in shelf.free_spans.iter().enumerate() {
+                if span.width >= slot_w {
+                    let s_waste = span.width - slot_w;
+                    if h_waste < best_height_waste
+                        || (h_waste == best_height_waste && s_waste < best_span_waste)
+                    {
+                        best_height_waste = h_waste;
+                        best_span_waste = s_waste;
+                        best_shelf = Some((si, fi));
+                        if h_waste == 0 && s_waste == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if best_height_waste == 0 && best_span_waste == 0 {
+                break;
+            }
+        }
+
+        let inset = self.options.content_inset();
+
+        if let Some((si, fi)) = best_shelf {
+            let shelf = &mut self.shelves[si];
+            let slot_x = shelf.free_spans[fi].x;
+            if shelf.free_spans[fi].width == slot_w {
+                shelf.free_spans.remove(fi);
+            } else {
+                shelf.free_spans[fi].x += slot_w;
+                shelf.free_spans[fi].width -= slot_w;
+            }
+            shelf.live_count += 1;
+            let rect = AtlasRect::new(slot_x + inset, shelf.y + inset, width, height);
+            let id = self.insert_slot(si, slot_x, slot_w, rect);
+            return Some(Allocation {
+                id,
+                rect,
+                rotated: false,
+            });
+        }
+
+        // Open a new shelf
+        let y = self.next_y;
+        if y.checked_add(slot_h)? > self.height {
+            return None;
+        }
+        self.next_y = y + slot_h;
+        let mut free_spans = Vec::new();
+        if avail_w > slot_w {
+            free_spans.push(FreeSpan {
+                x: origin + slot_w,
+                width: avail_w - slot_w,
+            });
+        }
+        let si = self.shelves.len();
+        self.shelves.push(Shelf {
+            y,
+            height: slot_h,
+            free_spans,
+            live_count: 1,
+        });
+        let rect = AtlasRect::new(origin + inset, y + inset, width, height);
+        let id = self.insert_slot(si, origin, slot_w, rect);
+        Some(Allocation {
+            id,
+            rect,
+            rotated: false,
+        })
+    }
+
+    /// Frees a previously allocated rectangle, coalescing adjacent free space on its shelf and
+    /// reclaiming trailing empty shelves.
+    ///
+    /// Returns `true` if `id` was live and freed, or `false` if `id` was invalid or already freed.
+    pub fn deallocate(&mut self, id: AllocId) -> bool {
+        let idx = id.index();
+        if idx >= self.slots.len() {
+            return false;
+        }
+        let slot = self.slots[idx];
+        if !slot.occupied || slot.generation != id.generation() {
+            return false;
+        }
+        self.slots[idx].occupied = false;
+        self.slots[idx].generation = slot.generation.wrapping_add(1);
+        self.free_slots.push(idx as u32);
+        self.live_count -= 1;
+        self.used_area -= slot.rect.area();
+
+        let shelf = &mut self.shelves[slot.shelf_idx];
+        shelf.live_count -= 1;
+        insert_and_coalesce_span(
+            &mut shelf.free_spans,
+            FreeSpan {
+                x: slot.slot_x,
+                width: slot.slot_w,
+            },
+        );
+
+        // Pop any trailing completely empty shelves so new heights can reclaim vertical space.
+        while let Some(last) = self.shelves.last() {
+            if last.live_count == 0 {
+                self.next_y = last.y;
+                self.shelves.pop();
+            } else {
+                break;
+            }
+        }
+        true
+    }
+
+    /// Monotonically grows the atlas to `new_width x new_height` without invalidating or moving
+    /// any existing allocations.
+    ///
+    /// Dimensions smaller than the current width or height are clamped to the current dimensions.
+    pub fn grow(&mut self, new_width: u32, new_height: u32) {
+        let target_w = new_width.max(self.width);
+        let target_h = new_height.max(self.height);
+        if target_w == self.width && target_h == self.height {
+            return;
+        }
+        let old_w = self.width;
+        let origin = self.options.origin_offset();
+        if target_w > old_w {
+            let added_x = old_w.max(origin);
+            let added_w = target_w.saturating_sub(added_x);
+            if added_w > 0 {
+                for shelf in self.shelves.iter_mut() {
+                    insert_and_coalesce_span(
+                        &mut shelf.free_spans,
+                        FreeSpan {
+                            x: added_x,
+                            width: added_w,
+                        },
+                    );
+                }
+            }
+        }
+        self.width = target_w;
+        self.height = target_h;
+    }
+
+    /// Clears all allocations while keeping the current dimensions and options.
+    pub fn clear(&mut self) {
+        self.shelves.clear();
+        self.next_y = self.options.origin_offset();
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if slot.occupied {
+                slot.occupied = false;
+                slot.generation = slot.generation.wrapping_add(1);
+                self.free_slots.push(i as u32);
+            }
+        }
+        self.live_count = 0;
+        self.used_area = 0;
+    }
+
+    /// Resizes the allocator to `new_width x new_height` and clears all existing allocations.
+    pub fn reset(&mut self, new_width: u32, new_height: u32) {
+        self.width = new_width;
+        self.height = new_height;
+        self.clear();
+    }
+
+    /// Collects all currently live allocations into a `Vec`.
+    pub fn allocations(&self) -> Vec<Allocation> {
+        let mut out = Vec::with_capacity(self.live_count);
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.occupied {
+                out.push(Allocation {
+                    id: AllocId::from_parts(i as u32, slot.generation),
+                    rect: slot.rect,
+                    rotated: false,
+                });
+            }
+        }
+        out
+    }
+
+    fn insert_slot(
+        &mut self,
+        shelf_idx: usize,
+        slot_x: u32,
+        slot_w: u32,
+        rect: AtlasRect,
+    ) -> AllocId {
+        self.live_count += 1;
+        self.used_area += rect.area();
+        if let Some(idx_u32) = self.free_slots.pop() {
+            let idx = idx_u32 as usize;
+            let gen = self.slots[idx].generation;
+            self.slots[idx] = SlotEntry {
+                generation: gen,
+                occupied: true,
+                shelf_idx,
+                slot_x,
+                slot_w,
+                rect,
+            };
+            AllocId::from_parts(idx_u32, gen)
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(SlotEntry {
+                generation: 1,
+                occupied: true,
+                shelf_idx,
+                slot_x,
+                slot_w,
+                rect,
+            });
+            AllocId::from_parts(idx, 1)
+        }
+    }
+}
+
+fn insert_and_coalesce_span(spans: &mut Vec<FreeSpan>, new_span: FreeSpan) {
+    if new_span.width == 0 {
+        return;
+    }
+    let mut pos = 0;
+    while pos < spans.len() && spans[pos].x < new_span.x {
+        pos += 1;
+    }
+    spans.insert(pos, new_span);
+
+    // Merge with right neighbor if adjacent
+    if pos + 1 < spans.len() && spans[pos].x + spans[pos].width == spans[pos + 1].x {
+        spans[pos].width += spans[pos + 1].width;
+        spans.remove(pos + 1);
+    }
+    // Merge with left neighbor if adjacent
+    if pos > 0 && spans[pos - 1].x + spans[pos - 1].width == spans[pos].x {
+        spans[pos - 1].width += spans[pos].width;
+        spans.remove(pos);
+    }
+}

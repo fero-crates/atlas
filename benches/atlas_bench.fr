@@ -1,0 +1,45 @@
+//! Benchmarks for `atlas` dynamic allocators and offline batch packer.
+
+use atlas::{
+    AllocatorOptions, GuillotineAllocator, PackItem, PackOptions, ShelfAllocator, pack_rects,
+};
+
+#[bench]
+fn bench_shelf_alloc_256() {
+    let mut alloc = ShelfAllocator::new(2048, 2048);
+    for i in 0..256u32 {
+        let w = 12 + (i * 19) % 48;
+        let h = 12 + (i * 13) % 36;
+        let _ = alloc.allocate(w, h);
+    }
+}
+
+#[bench]
+fn bench_guillotine_alloc_256() {
+    let mut alloc = GuillotineAllocator::with_options(
+        2048,
+        2048,
+        AllocatorOptions {
+            padding: 1,
+            extrude: 0,
+            alignment: 1,
+            allow_rotation: true,
+        },
+    );
+    for i in 0..256u32 {
+        let w = 12 + (i * 19) % 64;
+        let h = 12 + (i * 13) % 48;
+        let _ = alloc.allocate(w, h);
+    }
+}
+
+#[bench]
+fn bench_pack_rects_128() {
+    let mut items = Vec::with_capacity(128);
+    for i in 0..128u32 {
+        let w = 16 + (i * 31) % 96;
+        let h = 16 + (i * 47) % 80;
+        items.push(PackItem::new(i, w, h));
+    }
+    let _ = pack_rects(&items, &PackOptions::default());
+}
