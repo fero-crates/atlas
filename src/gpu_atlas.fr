@@ -9,7 +9,7 @@ use gpu::{
 };
 
 use crate::{
-    blit::{BlitSource, extrude_packed_patch},
+    blit::BlitSource,
     guillotine::GuillotineAllocator,
     shelf::ShelfAllocator,
     types::{AllocId, Allocation, AllocatorOptions, AtlasRect, UvRect},
@@ -474,7 +474,7 @@ impl GpuAtlas {
                 width: src_width,
                 height: src_height,
             };
-            let patch = extrude_packed_patch(&src_view, bpp, rotated, extrude);
+            let patch = src_view.extrude_packed_patch(bpp, rotated, extrude);
             let patch_w = rect.width + extrude * 2;
             let patch_h = rect.height + extrude * 2;
             queue.write_texture(

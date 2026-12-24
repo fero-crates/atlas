@@ -9,7 +9,7 @@ use std::{
 
 use atlas::{
     AtlasManifest, AtlasPageInfo, AtlasRect, BlitPlacement, BlitSource, BlitTarget, PackItem,
-    PackOptions, SpriteEntry, UvRect, blit_subimage, pack_rects,
+    PackOptions, SpriteEntry, UvRect,
 };
 use cli::Parser;
 use image::{ColorType, Image, ImageFormat};
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 /// Pack sprite images into compact 2D texture atlas sheets and a JSON manifest.
 #[derive(Parser, Debug)]
-#[command(name = "atlas-pack", version = "0.1.0")]
+#[command(name = "atlas-pack", version = "0.2.0")]
 struct Args {
     /// Output directory for generated atlas images and manifest JSON
     #[arg(short = 'o', long = "output", default_value = ".")]
@@ -441,7 +441,7 @@ fn run(args: &Args) -> Result<AtlasManifest, String> {
         max_pages: args.max_pages,
     };
 
-    let packed = pack_rects(&pack_items, &opts);
+    let packed = opts.pack(&pack_items);
     if !packed.rejected.is_empty() {
         let names: Vec<String> = packed
             .rejected
@@ -500,8 +500,7 @@ fn run(args: &Args) -> Result<AtlasManifest, String> {
             height: ph,
             bytes_per_pixel: 4,
         };
-        blit_subimage(
-            &mut dst_view,
+        dst_view.blit_subimage(
             &src_view,
             BlitPlacement {
                 dst_x: item.rect.x,

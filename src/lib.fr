@@ -12,8 +12,8 @@
 //! * [`GuillotineAllocator`] — 2D guillotine bin packer with Best-Short-Side/Long-Side/Area
 //!   heuristics, optional 90-degree rotation, and fixpoint free-rectangle merging; ideal for
 //!   heterogeneous game sprites, decals, lightmaps, and shadow atlases.
-//! * [`pack_rects`] — multi-page offline batch packer that sorts inputs by size, searches for
-//!   compact power-of-two or tight page dimensions, and outputs ready-to-use UV coordinates.
+//! * [`PackOptions::pack`] — multi-page offline batch packer that sorts inputs by size, searches
+//!   for compact power-of-two or tight page dimensions, and outputs ready-to-use UV coordinates.
 //!
 //! # Optional Features
 //!
@@ -25,7 +25,7 @@
 //! # Quick Start
 //!
 //! ```fero
-//! use atlas::{AllocatorOptions, GuillotineAllocator, PackItem, PackOptions, pack_rects};
+//! use atlas::{GuillotineAllocator, PackItem, PackOptions};
 //!
 //! // Dynamic allocation + deallocation
 //! let mut alloc = GuillotineAllocator::new(512, 512);
@@ -40,7 +40,7 @@
 //!     PackItem::new("coin", 32, 32),
 //!     PackItem::new("banner", 256, 48),
 //! ];
-//! let packed = pack_rects(&items, &PackOptions::default());
+//! let packed = PackOptions::default().pack(&items);
 //! assert_eq!(packed.pages.len(), 1);
 //! assert_eq!(packed.items.len(), 3);
 //! ```
@@ -57,13 +57,13 @@ mod serde_impl;
 mod shelf;
 mod types;
 
-pub use blit::{BlitPlacement, BlitSource, BlitTarget, blit_subimage, extrude_packed_patch};
+pub use blit::{BlitPlacement, BlitSource, BlitTarget};
 #[cfg(feature = "gpu")]
 pub use gpu_atlas::{AllocatorKind, GpuAtlas, GpuAtlasDescriptor};
 pub use guillotine::{GuillotineAllocator, GuillotineHeuristic, SplitRule};
 pub use pack::{
     AtlasManifest, AtlasPageInfo, PackItem, PackOptions, PackResult, PackedItem, PackedPage,
-    SpriteEntry, pack_rects,
+    SpriteEntry,
 };
 pub use shelf::ShelfAllocator;
 pub use types::{AllocId, Allocation, AllocatorOptions, AtlasRect, UvRect};

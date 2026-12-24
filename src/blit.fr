@@ -1,6 +1,6 @@
 //! Pure-CPU pixel blitting, 90-degree clockwise rotation, and border extrusion helpers.
 
-/// Mutable destination image buffer for [`blit_subimage`].
+/// Mutable destination image buffer for [`BlitTarget::blit_subimage`].
 pub struct BlitTarget<'a> {
     /// Tightly packed destination pixel bytes (`width * height * bytes_per_pixel`).
     pub pixels: &'a mut [u8],
@@ -12,7 +12,116 @@ pub struct BlitTarget<'a> {
     pub bytes_per_pixel: u32,
 }
 
-/// Read-only source image buffer for [`blit_subimage`].
+impl<'a> BlitTarget<'a> {
+    /// Copies a tightly packed source image into this destination atlas buffer at
+    /// `(placement.dst_x, placement.dst_y)`, optionally rotating 90 degrees clockwise and
+    /// extruding the outer border pixels by `placement.extrude` texels on all four sides.
+    ///
+    /// Works with any uncompressed byte-per-texel format (`bytes_per_pixel` = 1 for `R8`, 4 for
+    /// `RGBA8`, 8 for `RGBA16F`, etc.).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self.bytes_per_pixel == 0`, if `src.pixels` or `self.pixels` is smaller than its
+    /// declared dimensions, or if the destination content region plus its `extrude` border lies
+    /// outside `self.width x self.height`.
+    pub fn blit_subimage(&mut self, src: &BlitSource<'_>, placement: BlitPlacement) {
+        assert!(self.bytes_per_pixel > 0, "bytes_per_pixel must be non-zero");
+        if src.width == 0 || src.height == 0 {
+            return;
+        }
+        let bpp = self.bytes_per_pixel as usize;
+        let src_needed = (src.width as usize) * (src.height as usize) * bpp;
+        let dst_needed = (self.width as usize) * (self.height as usize) * bpp;
+        assert!(src.pixels.len() >= src_needed, "source pixel buffer too small");
+        assert!(
+            self.pixels.len() >= dst_needed,
+            "destination pixel buffer too small"
+        );
+
+        let (placed_w, placed_h) = if placement.rotated {
+            (src.height, src.width)
+        } else {
+            (src.width, src.height)
+        };
+        let extrude = placement.extrude;
+        assert!(
+            placement.dst_x >= extrude
+                && placement.dst_y >= extrude
+                && placement.dst_x + placed_w + extrude <= self.width
+                && placement.dst_y + placed_h + extrude <= self.height,
+            "destination rect plus extrude border exceeds atlas bounds"
+        );
+
+        let dst_stride = (self.width as usize) * bpp;
+        let src_stride = (src.width as usize) * bpp;
+
+        // 1. Blit core pixels (upright or 90 degrees clockwise: (sx, sy) -> (src_h - 1 - sy, sx))
+        if !placement.rotated {
+            let row_bytes = (src.width as usize) * bpp;
+            for sy in 0..src.height as usize {
+                let s_off = sy * src_stride;
+                let d_off = ((placement.dst_y as usize) + sy) * dst_stride
+                    + (placement.dst_x as usize) * bpp;
+                self.pixels[d_off..d_off + row_bytes]
+                    .copy_from_slice(&src.pixels[s_off..s_off + row_bytes]);
+            }
+        } else {
+            for sy in 0..src.height as usize {
+                let dx = (placement.dst_x as usize) + ((src.height as usize) - 1 - sy);
+                for sx in 0..src.width as usize {
+                    let dy = (placement.dst_y as usize) + sx;
+                    let s_off = sy * src_stride + sx * bpp;
+                    let d_off = dy * dst_stride + dx * bpp;
+                    self.pixels[d_off..d_off + bpp]
+                        .copy_from_slice(&src.pixels[s_off..s_off + bpp]);
+                }
+            }
+        }
+
+        if extrude == 0 {
+            return;
+        }
+
+        let ex = extrude as usize;
+        let dx0 = placement.dst_x as usize;
+        let dy0 = placement.dst_y as usize;
+        let pw = placed_w as usize;
+        let ph = placed_h as usize;
+
+        // 2. Extrude top and bottom edges across [dx0 .. dx0 + pw)
+        let row_bytes = pw * bpp;
+        let top_src = dy0 * dst_stride + dx0 * bpp;
+        let bot_src = (dy0 + ph - 1) * dst_stride + dx0 * bpp;
+        for e in 1..=ex {
+            let top_dst = (dy0 - e) * dst_stride + dx0 * bpp;
+            let bot_dst = (dy0 + ph - 1 + e) * dst_stride + dx0 * bpp;
+            for i in 0..row_bytes {
+                self.pixels[top_dst + i] = self.pixels[top_src + i];
+                self.pixels[bot_dst + i] = self.pixels[bot_src + i];
+            }
+        }
+
+        // 3. Extrude left and right edges (including the newly extruded top/bottom rows = 4
+        //    corners)
+        for y in (dy0 - ex)..(dy0 + ph + ex) {
+            let row_base = y * dst_stride;
+            let left_src = row_base + dx0 * bpp;
+            let right_src = row_base + (dx0 + pw - 1) * bpp;
+            for e in 1..=ex {
+                let left_dst = row_base + (dx0 - e) * bpp;
+                let right_dst = row_base + (dx0 + pw - 1 + e) * bpp;
+                for c in 0..bpp {
+                    self.pixels[left_dst + c] = self.pixels[left_src + c];
+                    self.pixels[right_dst + c] = self.pixels[right_src + c];
+                }
+            }
+        }
+    }
+}
+
+/// Read-only source image buffer for [`BlitTarget::blit_subimage`] and
+/// [`BlitSource::extrude_packed_patch`].
 pub struct BlitSource<'a> {
     /// Tightly packed source pixel bytes (`width * height * bytes_per_pixel`).
     pub pixels: &'a [u8],
@@ -22,7 +131,47 @@ pub struct BlitSource<'a> {
     pub height: u32,
 }
 
-/// Placement parameters for [`blit_subimage`].
+impl<'a> BlitSource<'a> {
+    /// Builds a tightly packed `(width + 2*extrude) x (height + 2*extrude)` buffer containing
+    /// `self` centered inside its duplicated edge pixels (optionally rotated 90 degrees
+    /// clockwise).
+    ///
+    /// Ideal for uploading a single padded/extruded sub-region to a GPU texture with one
+    /// `queue.write_texture(...)` call.
+    pub fn extrude_packed_patch(
+        &self,
+        bytes_per_pixel: u32,
+        rotated: bool,
+        extrude: u32,
+    ) -> Vec<u8> {
+        let (pw, ph) = if rotated {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        };
+        let out_w = pw + extrude * 2;
+        let out_h = ph + extrude * 2;
+        let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * (bytes_per_pixel as usize)];
+        let mut target = BlitTarget {
+            pixels: &mut out,
+            width: out_w,
+            height: out_h,
+            bytes_per_pixel,
+        };
+        target.blit_subimage(
+            self,
+            BlitPlacement {
+                dst_x: extrude,
+                dst_y: extrude,
+                rotated,
+                extrude,
+            },
+        );
+        out
+    }
+}
+
+/// Placement parameters for [`BlitTarget::blit_subimage`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct BlitPlacement {
     /// Destination left X coordinate in texels (content origin, inside any extrusion border).
@@ -33,143 +182,4 @@ pub struct BlitPlacement {
     pub rotated: bool,
     /// Number of border texels to extrude outward on all four sides (`0` = no extrusion).
     pub extrude: u32,
-}
-
-/// Copies a tightly packed source image into a destination atlas buffer at
-/// `(placement.dst_x, placement.dst_y)`, optionally rotating 90 degrees clockwise and extruding
-/// the outer border pixels by `placement.extrude` texels on all four sides.
-///
-/// Works with any uncompressed byte-per-texel format (`bytes_per_pixel` = 1 for `R8`, 4 for
-/// `RGBA8`, 8 for `RGBA16F`, etc.).
-///
-/// # Panics
-///
-/// Panics if `dst.bytes_per_pixel == 0`, if `src.pixels` or `dst.pixels` is smaller than its
-/// declared dimensions, or if the destination content region plus its `extrude` border lies
-/// outside `dst.width x dst.height`.
-pub fn blit_subimage(dst: &mut BlitTarget<'_>, src: &BlitSource<'_>, placement: BlitPlacement) {
-    assert!(dst.bytes_per_pixel > 0, "bytes_per_pixel must be non-zero");
-    if src.width == 0 || src.height == 0 {
-        return;
-    }
-    let bpp = dst.bytes_per_pixel as usize;
-    let src_needed = (src.width as usize) * (src.height as usize) * bpp;
-    let dst_needed = (dst.width as usize) * (dst.height as usize) * bpp;
-    assert!(src.pixels.len() >= src_needed, "source pixel buffer too small");
-    assert!(dst.pixels.len() >= dst_needed, "destination pixel buffer too small");
-
-    let (placed_w, placed_h) = if placement.rotated {
-        (src.height, src.width)
-    } else {
-        (src.width, src.height)
-    };
-    let extrude = placement.extrude;
-    assert!(
-        placement.dst_x >= extrude
-            && placement.dst_y >= extrude
-            && placement.dst_x + placed_w + extrude <= dst.width
-            && placement.dst_y + placed_h + extrude <= dst.height,
-        "destination rect plus extrude border exceeds atlas bounds"
-    );
-
-    let dst_stride = (dst.width as usize) * bpp;
-    let src_stride = (src.width as usize) * bpp;
-
-    // 1. Blit core pixels (upright or 90 degrees clockwise: (sx, sy) -> (src_h - 1 - sy, sx))
-    if !placement.rotated {
-        let row_bytes = (src.width as usize) * bpp;
-        for sy in 0..src.height as usize {
-            let s_off = sy * src_stride;
-            let d_off =
-                ((placement.dst_y as usize) + sy) * dst_stride + (placement.dst_x as usize) * bpp;
-            dst.pixels[d_off..d_off + row_bytes]
-                .copy_from_slice(&src.pixels[s_off..s_off + row_bytes]);
-        }
-    } else {
-        for sy in 0..src.height as usize {
-            let dx = (placement.dst_x as usize) + ((src.height as usize) - 1 - sy);
-            for sx in 0..src.width as usize {
-                let dy = (placement.dst_y as usize) + sx;
-                let s_off = sy * src_stride + sx * bpp;
-                let d_off = dy * dst_stride + dx * bpp;
-                dst.pixels[d_off..d_off + bpp].copy_from_slice(&src.pixels[s_off..s_off + bpp]);
-            }
-        }
-    }
-
-    if extrude == 0 {
-        return;
-    }
-
-    let ex = extrude as usize;
-    let dx0 = placement.dst_x as usize;
-    let dy0 = placement.dst_y as usize;
-    let pw = placed_w as usize;
-    let ph = placed_h as usize;
-
-    // 2. Extrude top and bottom edges across [dx0 .. dx0 + pw)
-    let row_bytes = pw * bpp;
-    let top_src = dy0 * dst_stride + dx0 * bpp;
-    let bot_src = (dy0 + ph - 1) * dst_stride + dx0 * bpp;
-    for e in 1..=ex {
-        let top_dst = (dy0 - e) * dst_stride + dx0 * bpp;
-        let bot_dst = (dy0 + ph - 1 + e) * dst_stride + dx0 * bpp;
-        for i in 0..row_bytes {
-            dst.pixels[top_dst + i] = dst.pixels[top_src + i];
-            dst.pixels[bot_dst + i] = dst.pixels[bot_src + i];
-        }
-    }
-
-    // 3. Extrude left and right edges (including the newly extruded top/bottom rows = 4 corners)
-    for y in (dy0 - ex)..(dy0 + ph + ex) {
-        let row_base = y * dst_stride;
-        let left_src = row_base + dx0 * bpp;
-        let right_src = row_base + (dx0 + pw - 1) * bpp;
-        for e in 1..=ex {
-            let left_dst = row_base + (dx0 - e) * bpp;
-            let right_dst = row_base + (dx0 + pw - 1 + e) * bpp;
-            for c in 0..bpp {
-                dst.pixels[left_dst + c] = dst.pixels[left_src + c];
-                dst.pixels[right_dst + c] = dst.pixels[right_src + c];
-            }
-        }
-    }
-}
-
-/// Builds a tightly packed `(width + 2*extrude) x (height + 2*extrude)` buffer containing `src`
-/// centered inside its duplicated edge pixels (optionally rotated 90 degrees clockwise).
-///
-/// Ideal for uploading a single padded/extruded sub-region to a GPU texture with one
-/// `queue.write_texture(...)` call.
-pub fn extrude_packed_patch(
-    src: &BlitSource<'_>,
-    bytes_per_pixel: u32,
-    rotated: bool,
-    extrude: u32,
-) -> Vec<u8> {
-    let (pw, ph) = if rotated {
-        (src.height, src.width)
-    } else {
-        (src.width, src.height)
-    };
-    let out_w = pw + extrude * 2;
-    let out_h = ph + extrude * 2;
-    let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * (bytes_per_pixel as usize)];
-    let mut target = BlitTarget {
-        pixels: &mut out,
-        width: out_w,
-        height: out_h,
-        bytes_per_pixel,
-    };
-    blit_subimage(
-        &mut target,
-        src,
-        BlitPlacement {
-            dst_x: extrude,
-            dst_y: extrude,
-            rotated,
-            extrude,
-        },
-    );
-    out
 }
