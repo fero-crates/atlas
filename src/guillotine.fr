@@ -52,6 +52,25 @@ struct SlotEntry {
 /// Dynamic 2D guillotine rectangle bin packer supporting arbitrary aspect ratios, optional
 /// 90-degree clockwise rotation, individual [`Self::deallocate`] with fixpoint free-rectangle
 /// coalescing, and non-destructive [`Self::grow`].
+///
+/// # Examples
+///
+/// ```fero
+/// use atlas::{AllocatorOptions, GuillotineAllocator};
+///
+/// let opts = AllocatorOptions {
+///     padding: 1,
+///     extrude: 1,
+///     alignment: 1,
+///     allow_rotation: true,
+/// };
+/// let mut alloc = GuillotineAllocator::with_options(128, 64, opts);
+/// let tall = alloc.allocate(40, 100).unwrap();
+/// assert!(tall.rotated);
+/// assert_eq!(tall.rect.width, 100);
+/// assert_eq!(tall.rect.height, 40);
+/// assert!(alloc.deallocate(tall.id));
+/// ```
 #[derive(Clone, Debug)]
 pub struct GuillotineAllocator {
     width: u32,

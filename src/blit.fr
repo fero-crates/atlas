@@ -25,14 +25,53 @@ impl<'a> BlitTarget<'a> {
     /// Panics if `self.bytes_per_pixel == 0`, if `src.pixels` or `self.pixels` is smaller than its
     /// declared dimensions, or if the destination content region plus its `extrude` border lies
     /// outside `self.width x self.height`.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use atlas::{BlitPlacement, BlitSource, BlitTarget};
+    ///
+    /// let src_pixels: [u8; 16] = [
+    ///     255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    /// ];
+    /// let mut atlas_pixels = vec![0u8; 6 * 6 * 4];
+    /// let src = BlitSource {
+    ///     pixels: &src_pixels,
+    ///     width: 2,
+    ///     height: 2,
+    /// };
+    /// let mut target = BlitTarget {
+    ///     pixels: &mut atlas_pixels,
+    ///     width: 6,
+    ///     height: 6,
+    ///     bytes_per_pixel: 4,
+    /// };
+    /// target.blit_subimage(
+    ///     &src,
+    ///     BlitPlacement {
+    ///         dst_x: 2,
+    ///         dst_y: 2,
+    ///         rotated: false,
+    ///         extrude: 1,
+    ///     },
+    /// );
+    /// let corner = (1 * 6 + 1) * 4;
+    /// assert_eq!(&atlas_pixels[corner..corner + 4], &[255, 0, 0, 255]);
+    /// ```
     pub fn blit_subimage(&mut self, src: &BlitSource<'_>, placement: BlitPlacement) {
         assert!(self.bytes_per_pixel > 0, "bytes_per_pixel must be non-zero");
         if src.width == 0 || src.height == 0 {
             return;
         }
         let bpp = self.bytes_per_pixel as usize;
-        let src_needed = (src.width as usize) * (src.height as usize) * bpp;
-        let dst_needed = (self.width as usize) * (self.height as usize) * bpp;
+        let src_needed = (src.width as usize)
+            .checked_mul(src.height as usize)
+            .and_then(|n| n.checked_mul(bpp))
+            .expect("source pixel buffer size overflow");
+        let dst_needed = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|n| n.checked_mul(bpp))
+            .expect("destination pixel buffer size overflow");
         assert!(src.pixels.len() >= src_needed, "source pixel buffer too small");
         assert!(
             self.pixels.len() >= dst_needed,
@@ -45,11 +84,13 @@ impl<'a> BlitTarget<'a> {
             (src.width, src.height)
         };
         let extrude = placement.extrude;
+        let end_x = (placement.dst_x as u64) + (placed_w as u64) + (extrude as u64);
+        let end_y = (placement.dst_y as u64) + (placed_h as u64) + (extrude as u64);
         assert!(
             placement.dst_x >= extrude
                 && placement.dst_y >= extrude
-                && placement.dst_x + placed_w + extrude <= self.width
-                && placement.dst_y + placed_h + extrude <= self.height,
+                && end_x <= (self.width as u64)
+                && end_y <= (self.height as u64),
             "destination rect plus extrude border exceeds atlas bounds"
         );
 
@@ -149,9 +190,16 @@ impl<'a> BlitSource<'a> {
         } else {
             (self.width, self.height)
         };
-        let out_w = pw + extrude * 2;
-        let out_h = ph + extrude * 2;
-        let mut out = vec![0u8; (out_w as usize) * (out_h as usize) * (bytes_per_pixel as usize)];
+        let pad = extrude
+            .checked_mul(2)
+            .expect("extrude border size overflow");
+        let out_w = pw.checked_add(pad).expect("extruded patch width overflow");
+        let out_h = ph.checked_add(pad).expect("extruded patch height overflow");
+        let out_len = (out_w as usize)
+            .checked_mul(out_h as usize)
+            .and_then(|n| n.checked_mul(bytes_per_pixel as usize))
+            .expect("extruded patch buffer size overflow");
+        let mut out = vec![0u8; out_len];
         let mut target = BlitTarget {
             pixels: &mut out,
             width: out_w,

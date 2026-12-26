@@ -32,6 +32,20 @@ struct SlotEntry {
 /// Well suited for dynamic font glyph caches, UI icons, and textures whose heights cluster into a
 /// handful of buckets. For highly varied sprite aspect ratios or 90-degree rotation, see
 /// [`crate::GuillotineAllocator`].
+///
+/// # Examples
+///
+/// ```fero
+/// use atlas::ShelfAllocator;
+///
+/// let mut alloc = ShelfAllocator::new(256, 256);
+/// let a = alloc.allocate(32, 24).unwrap();
+/// let b = alloc.allocate(48, 24).unwrap();
+/// assert_eq!(alloc.len(), 2);
+/// assert!(alloc.deallocate(a.id));
+/// assert!(alloc.get(a.id).is_none());
+/// assert_eq!(alloc.get(b.id), Some(b));
+/// ```
 #[derive(Clone, Debug)]
 pub struct ShelfAllocator {
     width: u32,

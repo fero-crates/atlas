@@ -1,0 +1,149 @@
+//! Pure-CPU offline sprite-sheet packing, pixel blitting with 90-degree rotation and border
+//! extrusion, and manifest generation.
+
+use atlas::{
+    AtlasManifest, AtlasPageInfo, BlitPlacement, BlitSource, BlitTarget, PackItem, PackOptions,
+    SpriteEntry,
+};
+
+struct SyntheticSprite {
+    name: &'static str,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+fn make_solid_sprite(
+    name: &'static str,
+    width: u32,
+    height: u32,
+    color: [u8; 4],
+) -> SyntheticSprite {
+    let count = (width as usize) * (height as usize);
+    let mut rgba = Vec::with_capacity(count * 4);
+    for _ in 0..count {
+        rgba.extend_from_slice(&color);
+    }
+    SyntheticSprite {
+        name,
+        width,
+        height,
+        rgba,
+    }
+}
+
+fn main() {
+    let sprites = vec![
+        make_solid_sprite("hero", 48, 64, [230, 60, 60, 255]),
+        make_solid_sprite("slime", 32, 24, [60, 210, 90, 255]),
+        make_solid_sprite("banner", 112, 24, [70, 130, 240, 255]),
+        make_solid_sprite("coin", 16, 16, [245, 210, 50, 255]),
+        make_solid_sprite("tree", 40, 88, [45, 140, 65, 255]),
+    ];
+
+    let pack_items: Vec<PackItem<usize>> = sprites
+        .iter()
+        .enumerate()
+        .map(|(i, s)| PackItem::new(i, s.width, s.height))
+        .collect();
+
+    let opts = PackOptions {
+        min_width: 64,
+        min_height: 64,
+        max_width: 512,
+        max_height: 512,
+        power_of_two: true,
+        square: false,
+        padding: 1,
+        extrude: 1,
+        alignment: 1,
+        allow_rotation: true,
+        max_pages: None,
+    };
+
+    let packed = opts.pack(&pack_items);
+    assert!(packed.rejected.is_empty());
+
+    // Allocate RGBA8 pixel buffers for each output page and build an AtlasManifest.
+    let mut page_buffers: Vec<Vec<u8>> = Vec::with_capacity(packed.pages.len());
+    let mut manifest = AtlasManifest::new();
+
+    for (idx, page) in packed.pages.iter().enumerate() {
+        let len = (page.width as usize) * (page.height as usize) * 4;
+        page_buffers.push(vec![0u8; len]);
+        manifest.pages.push(AtlasPageInfo {
+            index: idx,
+            image: format!("sprites_{}.png", idx),
+            width: page.width,
+            height: page.height,
+        });
+    }
+
+    for item in packed.items.iter() {
+        let sprite = &sprites[item.key];
+        let page = packed.pages[item.page];
+        let src = BlitSource {
+            pixels: &sprite.rgba,
+            width: sprite.width,
+            height: sprite.height,
+        };
+        let mut dst = BlitTarget {
+            pixels: &mut page_buffers[item.page],
+            width: page.width,
+            height: page.height,
+            bytes_per_pixel: 4,
+        };
+        dst.blit_subimage(
+            &src,
+            BlitPlacement {
+                dst_x: item.rect.x,
+                dst_y: item.rect.y,
+                rotated: item.rotated,
+                extrude: opts.extrude,
+            },
+        );
+        manifest.sprites.push(SpriteEntry {
+            name: sprite.name.to_string(),
+            page: item.page,
+            rect: item.rect,
+            rotated: item.rotated,
+            uv: item.uv,
+            source_width: sprite.width,
+            source_height: sprite.height,
+            trim_x: 0,
+            trim_y: 0,
+        });
+    }
+
+    println!(
+        "Packed {} sprites into {} page(s):",
+        manifest.sprites.len(),
+        manifest.pages.len()
+    );
+    for (idx, page) in packed.pages.iter().enumerate() {
+        println!(
+            "  page {}: {} ({}x{}, {:.1}% occupied)",
+            idx,
+            manifest.pages[idx].image,
+            page.width,
+            page.height,
+            page.occupancy * 100.0
+        );
+    }
+    for entry in manifest.sprites.iter() {
+        println!(
+            "  {:<8} page={} rect=({:>3},{:>3} {:>3}x{:>2}) rotated={:<5} uv=[{:.3}, {:.3} .. {:.3}, {:.3}]",
+            entry.name,
+            entry.page,
+            entry.rect.x,
+            entry.rect.y,
+            entry.rect.width,
+            entry.rect.height,
+            entry.rotated,
+            entry.uv.u_min,
+            entry.uv.v_min,
+            entry.uv.u_max,
+            entry.uv.v_max
+        );
+    }
+}

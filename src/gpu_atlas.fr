@@ -161,6 +161,47 @@ impl DynamicAllocator {
 /// UI icons, `R8Unorm` for glyph masks, or `Rgba16Float` for HDR decals), incremental sub-region
 /// uploads via `gpu::Queue::write_texture`, automatic edge extrusion, individual
 /// [`Self::deallocate`], and non-destructive GPU-to-GPU [`Self::grow`].
+///
+/// # Examples
+///
+/// ```fero,no_run
+/// use atlas::{AllocatorKind, AllocatorOptions, GpuAtlas, GpuAtlasDescriptor};
+/// use gpu::{
+///     Backends, DeviceDescriptor, FilterMode, Instance, RequestAdapterOptions, TextureFormat,
+/// };
+///
+/// let instance = Instance::new(Backends::PRIMARY);
+/// let adapter = instance
+///     .request_adapter(&RequestAdapterOptions::default())
+///     .unwrap();
+/// let (device, queue) = adapter
+///     .request_device(&DeviceDescriptor::default())
+///     .unwrap();
+///
+/// let mut atlas = GpuAtlas::new(
+///     &device,
+///     &GpuAtlasDescriptor {
+///         label: Some("sprites"),
+///         initial_size: (256, 256),
+///         max_size: (2048, 2048),
+///         format: TextureFormat::Rgba8UnormSrgb,
+///         filter: FilterMode::Linear,
+///         allocator: AllocatorKind::Guillotine,
+///         options: AllocatorOptions {
+///             padding: 1,
+///             extrude: 1,
+///             alignment: 1,
+///             allow_rotation: false,
+///         },
+///     },
+/// )
+/// .unwrap();
+///
+/// let pixels = vec![255u8; 16 * 16 * 4];
+/// let alloc = atlas.upload(&queue, 16, 16, &pixels).unwrap().unwrap();
+/// let _uv = atlas.uv(alloc.rect);
+/// let _grew = atlas.grow(&device, &queue, 512, 512).unwrap();
+/// ```
 pub struct GpuAtlas {
     allocator: DynamicAllocator,
     label: Option<String>,
@@ -340,6 +381,10 @@ impl GpuAtlas {
     }
 
     /// Uploads tightly packed pixel data into an already-allocated `rect` (unrotated).
+    ///
+    /// Returns `Err(GpuError::Validation(_))` if `rect` together with any configured `extrude`
+    /// border lies outside the current atlas texture bounds, if `pixels` is smaller than required,
+    /// or if the backing texture format is block-compressed.
     pub fn upload_at(&self, queue: &Queue, rect: AtlasRect, pixels: &[u8]) -> GpuResult<()> {
         self.upload_region(queue, rect, rect.width, rect.height, pixels, false)
     }
@@ -435,8 +480,32 @@ impl GpuAtlas {
                 "GpuAtlas::upload does not support automatic upload for block-compressed formats; upload directly to texture()".to_string(),
             ));
         }
+
+        let extrude = self.allocator.options().extrude;
+        let atlas_w = self.width();
+        let atlas_h = self.height();
+        let end_x = (rect.x as u64) + (rect.width as u64) + (extrude as u64);
+        let end_y = (rect.y as u64) + (rect.height as u64) + (extrude as u64);
+        if rect.x < extrude
+            || rect.y < extrude
+            || end_x > (atlas_w as u64)
+            || end_y > (atlas_h as u64)
+        {
+            return Err(GpuError::Validation(
+                format!(
+                "upload rect {:?} with extrude {} exceeds atlas bounds {}x{}",
+                rect, extrude, atlas_w, atlas_h
+            ),
+            ));
+        }
+
         let bpp = self.format.bytes_per_pixel();
-        let expected = (src_width as usize) * (src_height as usize) * (bpp as usize);
+        let expected = (src_width as usize)
+            .checked_mul(src_height as usize)
+            .and_then(|n| n.checked_mul(bpp as usize))
+            .ok_or_else(|| {
+                GpuError::Validation("pixel buffer size calculation overflowed".to_string())
+            })?;
         if pixels.len() < expected {
             return Err(GpuError::Validation(
                 format!(
@@ -447,8 +516,10 @@ impl GpuAtlas {
             ));
         }
 
-        let extrude = self.allocator.options().extrude;
         if extrude == 0 && !rotated {
+            let bytes_per_row = rect.width.checked_mul(bpp).ok_or_else(|| {
+                GpuError::Validation("bytes_per_row calculation overflowed".to_string())
+            })?;
             queue.write_texture(
                 TexelCopyTextureInfo {
                     texture: &self.texture,
@@ -463,20 +534,32 @@ impl GpuAtlas {
                 &pixels[..expected],
                 TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(rect.width * bpp),
+                    bytes_per_row: Some(bytes_per_row),
                     rows_per_image: Some(rect.height),
                 },
                 Extent3d::d2(rect.width, rect.height),
             )
         } else {
+            let patch_w = rect.width + extrude * 2;
+            let patch_h = rect.height + extrude * 2;
+            let bytes_per_row = patch_w.checked_mul(bpp).ok_or_else(|| {
+                GpuError::Validation("bytes_per_row calculation overflowed".to_string())
+            })?;
+            if (patch_w as usize)
+                .checked_mul(patch_h as usize)
+                .and_then(|n| n.checked_mul(bpp as usize))
+                .is_none()
+            {
+                return Err(GpuError::Validation(
+                    "extruded patch buffer size calculation overflowed".to_string(),
+                ));
+            }
             let src_view = BlitSource {
                 pixels: &pixels[..expected],
                 width: src_width,
                 height: src_height,
             };
             let patch = src_view.extrude_packed_patch(bpp, rotated, extrude);
-            let patch_w = rect.width + extrude * 2;
-            let patch_h = rect.height + extrude * 2;
             queue.write_texture(
                 TexelCopyTextureInfo {
                     texture: &self.texture,
@@ -491,7 +574,7 @@ impl GpuAtlas {
                 &patch,
                 TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(patch_w * bpp),
+                    bytes_per_row: Some(bytes_per_row),
                     rows_per_image: Some(patch_h),
                 },
                 Extent3d::d2(patch_w, patch_h),

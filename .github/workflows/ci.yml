@@ -40,24 +40,34 @@ jobs:
         if: runner.os != 'Windows'
         run: fero fmt --check
 
-      - name: Check all targets and features
+      - name: Check all targets and feature combinations
         run: |
           fero check --all-targets -D warnings
+          fero check --all-targets -F serde -D warnings
+          fero check --all-targets -F gpu -D warnings
           fero check --all-targets --all-features -D warnings
 
       - name: Run pure-CPU tests (default features)
         run: fero test --check -D warnings
 
+      - name: Run serde feature tests
+        run: fero test -F serde --check -D warnings
+
+      - name: Run gpu feature tests
+        env:
+          FERO_GPU_REQUIRE_DEVICE: ${{ (runner.os == 'Linux' || runner.os == 'Windows') && '1' || '' }}
+        run: fero test -F gpu --check -D warnings
+
       - name: Run all-features tests (serde + gpu)
         env:
-          FERO_GPU_REQUIRE_DEVICE: ${{ runner.os == 'Linux' || runner.os == 'Windows' && '1' || '' }}
+          FERO_GPU_REQUIRE_DEVICE: ${{ (runner.os == 'Linux' || runner.os == 'Windows') && '1' || '' }}
         run: fero test --all-features --check -D warnings
 
       - name: Build benchmarks
         run: fero bench --no-run --check -D warnings
 
       - name: Check documentation
-        run: fero doc --no-deps --all-features -D warnings
+        run: fero doc --no-deps --all-features -D warnings --show-coverage --show-missing
 
       - name: Cross-target check
         if: runner.os == 'Linux'

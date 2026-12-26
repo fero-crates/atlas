@@ -87,6 +87,26 @@ impl PackOptions {
     /// using [`GuillotineAllocator`]. Each page automatically selects the smallest valid
     /// dimensions (power-of-two when `self.power_of_two` is `true`, or tight aligned bounds
     /// otherwise) up to `self.max_width x self.max_height`.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use atlas::{PackItem, PackOptions};
+    ///
+    /// let items = [
+    ///     PackItem::new("hero", 64, 96),
+    ///     PackItem::new("coin", 32, 32),
+    ///     PackItem::new("tile", 64, 64),
+    /// ];
+    /// let opts = PackOptions {
+    ///     allow_rotation: true,
+    ///     ..PackOptions::default()
+    /// };
+    /// let result = opts.pack(&items);
+    /// assert_eq!(result.pages.len(), 1);
+    /// assert_eq!(result.items.len(), 3);
+    /// assert!(result.rejected.is_empty());
+    /// ```
     pub fn pack<K: Clone>(&self, items: &[PackItem<K>]) -> PackResult<K> {
         let alloc_opts = self.allocator_options();
         let max_w = self.max_width.max(1);
@@ -158,11 +178,11 @@ impl PackOptions {
             if let Some((sw, sh)) = alloc_opts.slot_size(first.width, first.height) {
                 if alloc_opts.allow_rotation {
                     let smin = sw.min(sh);
-                    req_min_w = req_min_w.max((origin + smin).min(max_w));
-                    req_min_h = req_min_h.max((origin + smin).min(max_h));
+                    req_min_w = req_min_w.max(origin.saturating_add(smin).min(max_w));
+                    req_min_h = req_min_h.max(origin.saturating_add(smin).min(max_h));
                 } else {
-                    req_min_w = req_min_w.max((origin + sw).min(max_w));
-                    req_min_h = req_min_h.max((origin + sh).min(max_h));
+                    req_min_w = req_min_w.max(origin.saturating_add(sw).min(max_w));
+                    req_min_h = req_min_h.max(origin.saturating_add(sh).min(max_h));
                 }
             }
 
@@ -592,13 +612,13 @@ fn tighten_page_size(
     square: bool,
     opts: AllocatorOptions,
 ) -> (u32, u32) {
-    let border = opts.extrude + opts.padding;
+    let border = opts.extrude.saturating_add(opts.padding);
     let align = opts.effective_alignment();
     let mut req_w = min_w;
     let mut req_h = min_h;
     for &(_, rect, _) in placed.iter() {
-        req_w = req_w.max(rect.max_x() + border);
-        req_h = req_h.max(rect.max_y() + border);
+        req_w = req_w.max(rect.max_x().saturating_add(border));
+        req_h = req_h.max(rect.max_y().saturating_add(border));
     }
     if align > 1 {
         let rw = req_w % align;

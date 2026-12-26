@@ -234,6 +234,16 @@ fn batch_pack_single_and_multi_page() {
     assert_eq!(rej_res.items.len(), 1);
     assert_eq!(rej_res.rejected.len(), 1);
     assert_eq!(rej_res.rejected[0].key, "giant");
+
+    // Extreme padding/extrude does not overflow u32 addition during packing
+    let huge_pad_opts = PackOptions {
+        padding: u32::MAX / 2,
+        extrude: 1,
+        ..PackOptions::default()
+    };
+    let huge_pad_res = huge_pad_opts.pack(&[PackItem::new("a", 16, 16)]);
+    assert!(huge_pad_res.items.is_empty());
+    assert_eq!(huge_pad_res.rejected.len(), 1);
 }
 
 #[test]
@@ -468,4 +478,26 @@ fn gpu_atlas_upload_extrude_and_grow_readback() {
     assert_eq!(&bytes[core_off..core_off + 4], &[20, 240, 60, 255]);
     let ext_off = (((alloc.rect.y - 1) as usize) * 128 + ((alloc.rect.x - 1) as usize)) * 4;
     assert_eq!(&bytes[ext_off..ext_off + 4], &[20, 240, 60, 255]);
+
+    // upload_at rejects unpadded / out-of-bounds / overflowing rects with Err instead of panicking
+    assert!(
+        atlas
+            .upload_at(&queue, AtlasRect::new(0, 2, 4, 4), &sprite)
+            .is_err()
+    );
+    assert!(
+        atlas
+            .upload_at(&queue, AtlasRect::new(2, 0, 4, 4), &sprite)
+            .is_err()
+    );
+    assert!(
+        atlas
+            .upload_at(&queue, AtlasRect::new(125, 2, 4, 4), &sprite)
+            .is_err()
+    );
+    assert!(
+        atlas
+            .upload_at(&queue, AtlasRect::new(u32::MAX, 2, 4, 4), &sprite)
+            .is_err()
+    );
 }
