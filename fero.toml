@@ -1,6 +1,6 @@
 [package]
 name = "atlas"
-version = "0.2.2"
+version = "0.3.0"
 description = "Zero-dependency 2D texture atlas packing (dynamic shelf & guillotine allocators, offline sprite-sheet packer, CLI tool) with optional GPU and serde support"
 license = "MIT"
 repository = "https://github.com/fero-crates/atlas"
