@@ -1,7 +1,7 @@
 //! Dynamic 2D guillotine bin packer with free-rectangle merging, optional 90-degree rotation,
 //! and in-place growth.
 
-use crate::types::{AllocId, Allocation, AllocatorOptions, AtlasRect};
+use crate::types::{AllocId, Allocation, AllocatorOptions, AtlasRect, align_up_checked};
 
 /// Heuristic used by [`GuillotineAllocator`] to choose which free rectangle receives an
 /// incoming allocation.
@@ -49,6 +49,14 @@ struct SlotEntry {
     rotated: bool,
 }
 
+#[derive(Copy, Clone, Debug)]
+struct FreeRect {
+    rect: AtlasRect,
+    // Whether it may join another one: allocate leaves such pieces, and the
+    // next free looks at them.
+    fresh: bool,
+}
+
 /// Dynamic 2D guillotine rectangle bin packer supporting arbitrary aspect ratios, optional
 /// 90-degree clockwise rotation, individual [`Self::deallocate`] with fixpoint free-rectangle
 /// coalescing, and non-destructive [`Self::grow`].
@@ -78,7 +86,7 @@ pub struct GuillotineAllocator {
     options: AllocatorOptions,
     heuristic: GuillotineHeuristic,
     split_rule: SplitRule,
-    free_rects: Vec<AtlasRect>,
+    free_rects: Vec<FreeRect>,
     slots: Vec<SlotEntry>,
     free_slots: Vec<u32>,
     live_count: usize,
@@ -136,13 +144,17 @@ impl GuillotineAllocator {
         self.free_rects.clear();
         let origin = self.options.origin_offset();
         if self.width > origin && self.height > origin {
-            self.free_rects.push(AtlasRect::new(
+            self.push_free(AtlasRect::new(
                 origin,
                 origin,
                 self.width - origin,
                 self.height - origin,
             ));
         }
+    }
+
+    fn push_free(&mut self, rect: AtlasRect) {
+        self.free_rects.push(FreeRect { rect, fresh: true });
     }
 
     /// Atlas width in texels.
@@ -240,7 +252,8 @@ impl GuillotineAllocator {
         let mut best_primary = u64::MAX;
         let mut best_secondary = u64::MAX;
 
-        for (i, &fr) in self.free_rects.iter().enumerate() {
+        for (i, free) in self.free_rects.iter().enumerate() {
+            let fr = free.rect;
             // Upright orientation
             if slot_w <= fr.width && slot_h <= fr.height {
                 let (p, s) = score_fit(self.heuristic, fr, slot_w, slot_h);
@@ -270,7 +283,7 @@ impl GuillotineAllocator {
         }
 
         let fi = best_idx?;
-        let fr = self.free_rects.swap_remove(fi);
+        let fr = self.free_rects.swap_remove(fi).rect;
         let (placed_w, placed_h, content_w, content_h) = if best_rotated {
             (slot_h, slot_w, height, width)
         } else {
@@ -289,24 +302,20 @@ impl GuillotineAllocator {
         if split_horizontal {
             // Right of placed rect (same height as placed rect)
             if rem_w > 0 {
-                self.free_rects
-                    .push(AtlasRect::new(fr.x + placed_w, fr.y, rem_w, placed_h));
+                self.push_free(AtlasRect::new(fr.x + placed_w, fr.y, rem_w, placed_h));
             }
             // Below placed rect (full free-rect width)
             if rem_h > 0 {
-                self.free_rects
-                    .push(AtlasRect::new(fr.x, fr.y + placed_h, fr.width, rem_h));
+                self.push_free(AtlasRect::new(fr.x, fr.y + placed_h, fr.width, rem_h));
             }
         } else {
             // Below placed rect (same width as placed rect)
             if rem_h > 0 {
-                self.free_rects
-                    .push(AtlasRect::new(fr.x, fr.y + placed_h, placed_w, rem_h));
+                self.push_free(AtlasRect::new(fr.x, fr.y + placed_h, placed_w, rem_h));
             }
             // Right of placed rect (full free-rect height)
             if rem_w > 0 {
-                self.free_rects
-                    .push(AtlasRect::new(fr.x + placed_w, fr.y, rem_w, fr.height));
+                self.push_free(AtlasRect::new(fr.x + placed_w, fr.y, rem_w, fr.height));
             }
         }
 
@@ -340,8 +349,13 @@ impl GuillotineAllocator {
         self.live_count -= 1;
         self.used_area -= slot.rect.area();
 
-        self.free_rects.push(slot.slot_rect);
-        self.merge_free_rects();
+        if self.live_count == 0 {
+            // Joining pieces two by two does not always give the whole back.
+            self.init_free_rect();
+        } else {
+            self.push_free(slot.slot_rect);
+            self.merge_free_rects();
+        }
         true
     }
 
@@ -365,21 +379,40 @@ impl GuillotineAllocator {
             return;
         }
 
-        let start_x = old_w.max(origin);
-        let start_y = old_h.max(origin);
+        // The new strips start at a multiple of the alignment. What the old
+        // size had over the last one is free (slots are multiples too), so
+        // the free rectangles there are made longer up to the strips.
+        let align = self.options.effective_alignment();
+        let start_x = align_up_checked(old_w.max(origin), align)
+            .unwrap_or(target_w)
+            .min(target_w);
+        let start_y = align_up_checked(old_h.max(origin), align)
+            .unwrap_or(target_h)
+            .min(target_h);
+        for free in self.free_rects.iter_mut() {
+            let r = &mut free.rect;
+            if r.x + r.width == old_w {
+                r.width = start_x - r.x;
+                free.fresh = true;
+            }
+            if r.y + r.height == old_h {
+                r.height = start_y - r.y;
+                free.fresh = true;
+            }
+        }
 
         // Right strip covering old height
-        if target_w > start_x && old_h > origin {
-            self.free_rects.push(AtlasRect::new(
+        if target_w > start_x && start_y > origin {
+            self.push_free(AtlasRect::new(
                 start_x,
                 origin,
                 target_w - start_x,
-                old_h - origin,
+                start_y - origin,
             ));
         }
         // Bottom strip covering full new width
         if target_h > start_y && target_w > origin {
-            self.free_rects.push(AtlasRect::new(
+            self.push_free(AtlasRect::new(
                 origin,
                 start_y,
                 target_w - origin,
@@ -425,48 +458,43 @@ impl GuillotineAllocator {
         out
     }
 
+    // Joins free rectangles until no two of them make a larger one. Those
+    // that are not fresh have been compared with each other before.
     fn merge_free_rects(&mut self) {
-        let mut merged = true;
-        while merged {
-            merged = false;
-            let mut i = 0;
-            while i < self.free_rects.len() {
-                let mut j = i + 1;
-                while j < self.free_rects.len() {
-                    let a = self.free_rects[i];
-                    let b = self.free_rects[j];
-                    if a.x == b.x && a.width == b.width {
-                        if a.y + a.height == b.y {
-                            self.free_rects[i].height += b.height;
-                            self.free_rects.swap_remove(j);
-                            merged = true;
-                            continue;
-                        } else if b.y + b.height == a.y {
-                            self.free_rects[i].y = b.y;
-                            self.free_rects[i].height += b.height;
-                            self.free_rects.swap_remove(j);
-                            merged = true;
-                            continue;
-                        }
-                    } else if a.y == b.y && a.height == b.height {
-                        if a.x + a.width == b.x {
-                            self.free_rects[i].width += b.width;
-                            self.free_rects.swap_remove(j);
-                            merged = true;
-                            continue;
-                        } else if b.x + b.width == a.x {
-                            self.free_rects[i].x = b.x;
-                            self.free_rects[i].width += b.width;
-                            self.free_rects.swap_remove(j);
-                            merged = true;
-                            continue;
-                        }
-                    }
-                    j += 1;
+        let mut i = 0;
+        while i < self.free_rects.len() {
+            if self.free_rects[i].fresh {
+                self.free_rects[i].fresh = false;
+                if self.merge_one(i) {
+                    // Others have moved.
+                    i = 0;
+                    continue;
                 }
-                i += 1;
             }
+            i += 1;
         }
+    }
+
+    // Joins the rectangle at i with others as long as that is possible.
+    fn merge_one(&mut self, mut i: usize) -> bool {
+        let mut merged = false;
+        let mut j = 0;
+        while j < self.free_rects.len() {
+            if j != i {
+                if let Some(rect) = joined(self.free_rects[i].rect, self.free_rects[j].rect) {
+                    self.free_rects[i].rect = rect;
+                    self.free_rects.swap_remove(j);
+                    if i == self.free_rects.len() {
+                        i = j;
+                    }
+                    merged = true;
+                    j = 0;
+                    continue;
+                }
+            }
+            j += 1;
+        }
+        merged
     }
 
     fn insert_slot(&mut self, slot_rect: AtlasRect, rect: AtlasRect, rotated: bool) -> AllocId {
@@ -495,6 +523,29 @@ impl GuillotineAllocator {
             AllocId::from_parts(idx, 1)
         }
     }
+}
+
+// The rectangle that a and b make together, if they do.
+#[inline]
+fn joined(a: AtlasRect, b: AtlasRect) -> Option<AtlasRect> {
+    if a.x == b.x && a.width == b.width {
+        if a.y + a.height == b.y || b.y + b.height == a.y {
+            return Some(AtlasRect::new(
+                a.x,
+                a.y.min(b.y),
+                a.width,
+                a.height + b.height,
+            ));
+        }
+    } else if a.y == b.y && a.height == b.height && (a.x + a.width == b.x || b.x + b.width == a.x) {
+        return Some(AtlasRect::new(
+            a.x.min(b.x),
+            a.y,
+            a.width + b.width,
+            a.height,
+        ));
+    }
+    None
 }
 
 #[inline]

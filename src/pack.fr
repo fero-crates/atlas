@@ -37,7 +37,8 @@ pub struct PackOptions {
     pub max_height: u32,
     /// Round page dimensions up to powers of two (default `true`).
     pub power_of_two: bool,
-    /// Force each output page to be square (`width == height`, default `false`).
+    /// Force each output page to be square (`width == height`, default `false`), up to the smaller
+    /// one of `max_width` and `max_height`.
     pub square: bool,
     /// Empty gutter in texels between adjacent slots and along the outer border (default `1`).
     pub padding: u32,
@@ -109,8 +110,20 @@ impl PackOptions {
     /// ```
     pub fn pack<K: Clone>(&self, items: &[PackItem<K>]) -> PackResult<K> {
         let alloc_opts = self.allocator_options();
-        let max_w = self.max_width.max(1);
-        let max_h = self.max_height.max(1);
+        let mut max_w = self.max_width;
+        let mut max_h = self.max_height;
+        if self.square {
+            max_w = max_w.min(max_h);
+            max_h = max_w;
+        }
+        if !self.power_of_two {
+            // The size of a page is a multiple of the alignment.
+            let align = alloc_opts.effective_alignment();
+            max_w -= max_w % align;
+            max_h -= max_h % align;
+        }
+        max_w = max_w.max(1);
+        max_h = max_h.max(1);
         let min_w = self.min_width.max(1).min(max_w);
         let min_h = self.min_height.max(1).min(max_h);
 

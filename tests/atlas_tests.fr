@@ -501,3 +501,87 @@ fn gpu_atlas_upload_extrude_and_grow_readback() {
             .is_err()
     );
 }
+
+#[test]
+fn square_pages_with_different_maxima_hold_their_items() {
+    let items: Vec<PackItem<u32>> = (0..12).map(|i| PackItem::new(i, 60, 80)).collect();
+    for power_of_two in [true, false] {
+        let packed = PackOptions {
+            max_width: 128,
+            max_height: 1024,
+            square: true,
+            power_of_two,
+            ..PackOptions::default()
+        }
+        .pack(&items);
+        assert_eq!(packed.items.len(), 12);
+        for page in packed.pages.iter() {
+            assert!(page.width == page.height && page.width <= 128);
+        }
+        for it in packed.items.iter() {
+            let page = &packed.pages[it.page];
+            assert!(it.rect.max_x() <= page.width && it.rect.max_y() <= page.height);
+        }
+    }
+}
+
+#[test]
+fn page_sizes_keep_the_maximum_with_an_alignment() {
+    let items: Vec<PackItem<u32>> = (0..30).map(|i| PackItem::new(i, 9, 13)).collect();
+    let packed = PackOptions {
+        min_width: 1,
+        min_height: 1,
+        max_width: 59,
+        max_height: 58,
+        power_of_two: false,
+        alignment: 5,
+        ..PackOptions::default()
+    }
+    .pack(&items);
+    assert!(packed.pages.len() > 1 && packed.rejected.is_empty());
+    for page in packed.pages.iter() {
+        assert!(page.width <= 59 && page.height <= 58);
+        assert_eq!((page.width % 5, page.height % 5), (0, 0));
+    }
+}
+
+#[test]
+fn guillotine_is_whole_again_when_all_is_freed() {
+    let mut alloc = GuillotineAllocator::new(1024, 1024);
+    let mut x = 7u32;
+    for _ in 0..20 {
+        let mut ids = Vec::new();
+        for _ in 0..150 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if let Some(a) = alloc.allocate(5 + (x >> 24) % 90, 5 + (x >> 16) % 90) {
+                ids.push(a.id);
+            }
+        }
+        while !ids.is_empty() {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let id = ids.swap_remove((x >> 8) as usize % ids.len());
+            assert!(alloc.deallocate(id));
+        }
+        assert_eq!(alloc.free_rect_count(), 1);
+    }
+    assert!(alloc.allocate(1022, 1022).is_some());
+}
+
+#[test]
+fn guillotine_keeps_the_alignment_after_grow() {
+    let options = AllocatorOptions {
+        padding: 0,
+        alignment: 4,
+        ..AllocatorOptions::default()
+    };
+    let mut alloc = GuillotineAllocator::with_options(70, 70, options);
+    let mut rects = vec![alloc.allocate(30, 30).unwrap().rect];
+    alloc.grow(139, 141);
+    while let Some(a) = alloc.allocate(8, 8) {
+        assert_eq!((a.rect.x % 4, a.rect.y % 4), (0, 0));
+        rects.push(a.rect);
+    }
+    // Nothing is lost at the old edge: 17 x 17 fields of 8, less the first.
+    assert_eq!(rects.len(), 17 * 17 - 16 + 1);
+    assert_no_overlaps(&rects, 139, 141, 0);
+}
