@@ -191,7 +191,7 @@ fn batch_pack_single_and_multi_page() {
     let res = opts.pack(&items);
     assert!(res.rejected.is_empty());
     assert_eq!(res.items.len(), items.len());
-    assert!(res.pages.len() >= 1);
+    assert!(!res.pages.is_empty());
 
     for (pi, page) in res.pages.iter().enumerate() {
         assert!(page.width.is_power_of_two());
